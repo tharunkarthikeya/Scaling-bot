@@ -11,6 +11,7 @@ import { reconcileCrmSync, syncCandidateToCrm } from './crm/sync.js';
 import { exportToAts } from './ats/export.js';
 import { processAgentResume } from './agents/resumes.js';
 import { processAgentHandoff } from './agents/handoff.js';
+import { AGENT_RESEND_SWEEP_MS, resendRefusedAgentNotices } from './agents/resend.js';
 import { ensureAtsCollections } from './ats/client.js';
 import { refreshSourcingContactNumbers } from './ats/sourcingGuard.js';
 import { crmConfigured } from './crm/client.js';
@@ -258,6 +259,9 @@ async function main(): Promise<void> {
         'crm-reconcile',
         reconcileCrmSync,
       ),
+      // Job orders Meta refused to deliver to an agent (error 131049), sent
+      // again 24 hours later at most twice. See agents/resend.ts.
+      scheduleWithLease(lease, AGENT_RESEND_SWEEP_MS, 'agent-resend', () => resendRefusedAgentNotices()),
     );
   }
 

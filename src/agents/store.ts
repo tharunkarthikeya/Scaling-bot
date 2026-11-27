@@ -35,15 +35,32 @@ export interface AgentJobOrderDetails {
   staff_phone: string;
 }
 
+/** Exactly what went to Meta, so a send Meta refused can be repeated word for word. */
+export interface AgentJobOrderMessage {
+  template: string;
+  parameters: string[];
+  image: string;
+}
+
 export interface AgentJobOrderNotice {
   /** The agent's WhatsApp number, as Meta writes it (digits with country code). */
   waId: string;
   jobOrderId: string;
-  /** The template message's id. */
+  /** The newest send's message id. A repeat send replaces it. */
   wamid?: string;
   lineId?: string;
+  /** When the CRM's broadcast first sent it. Repeat sends do not move it. */
   sentAt: Date;
   details: AgentJobOrderDetails;
+  /** Absent on notices written before 2026-11-28; those are never repeated. */
+  message?: AgentJobOrderMessage;
+  /** Meta's failed status for the newest send, from the webhook. Cleared by a repeat send. */
+  delivery?: { status: 'failed'; code?: number; title?: string; at: Date };
+  /** How many repeat sends were made (`agents/resend.ts`). */
+  resends?: number;
+  /** When the next repeat send is due. Absent when none is planned. */
+  resendAt?: Date;
+  lastSentAt?: Date;
 }
 
 /**
@@ -74,6 +91,7 @@ export async function ensureAgentIndexes(): Promise<void> {
     { key: { waId: 1, jobOrderId: 1 }, unique: true, name: 'waId_jobOrder_unique' },
     { key: { waId: 1, sentAt: -1 }, name: 'waId_sentAt' },
     { key: { wamid: 1 }, name: 'wamid', sparse: true },
+    { key: { resendAt: 1 }, name: 'resendAt', sparse: true },
     { key: { sentAt: 1 }, expireAfterSeconds: RETAIN_SECONDS, name: 'sentAt_ttl' },
   ]);
   await carryOverEarlierHandoffs();

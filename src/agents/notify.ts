@@ -211,17 +211,19 @@ export async function notifyAgentOfJobOrder(
   }
 
   try {
-    const result = await sendAgentJobOrderTemplate(
-      to,
-      agentJobOrderParameters(facts),
-      agentJobOrderImage(facts.poster_url),
-    );
+    const message = {
+      template: config.WHATSAPP_AGENT_JOB_ORDER_TEMPLATE,
+      parameters: agentJobOrderParameters(facts),
+      image: agentJobOrderImage(facts.poster_url),
+    };
+    const result = await sendAgentJobOrderTemplate(to, message.parameters, message.image);
     logger.info(
       { agentId: facts.agent_id, jobOrderId: facts.job_order_id, shadowed: result.shadowed },
       'told an agent about a new job order',
     );
     // Remembered as a record of the send. Not in shadow mode: nothing reached
-    // the agent.
+    // the agent. The exact message is kept so that, if Meta later refuses it
+    // (status webhook), `agents/resend.ts` can repeat it word for word.
     if (!result.shadowed) {
       await rememberAgentNotice({
         waId: to,
@@ -230,6 +232,7 @@ export async function notifyAgentOfJobOrder(
         lineId: config.WHATSAPP_AGENT_PHONE_NUMBER_ID,
         sentAt: new Date(),
         details: agentJobOrderDetails(facts),
+        message,
       });
     }
     return { sent: true, wamid: result.wamid, shadowed: result.shadowed };

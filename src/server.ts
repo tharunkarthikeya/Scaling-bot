@@ -28,6 +28,7 @@ import { ingestionRows, oldestUnfinishedAgeMs, IN_FLIGHT_STATUSES } from './inge
 import { record, renderMetrics } from './metrics/index.js';
 import { notifyAdminsOfSlaBreach, notifyStaffOfAssignment } from './staff/notify.js';
 import { notifyAgentOfJobOrder } from './agents/notify.js';
+import { recordAgentDeliveryFailure } from './agents/resend.js';
 import { isAgentResumeMessage } from './agents/resumes.js';
 import { isAgentHandoffLine } from './agents/handoff.js';
 import { isSourcingWhatsAppNumber } from './ats/sourcingGuard.js';
@@ -491,10 +492,12 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
     for (const status of statuses) {
       if (status.status === 'failed') {
         logger.warn(
-          { wamid: status.wamid, waId: status.waId, reason: status.errorTitle },
+          { wamid: status.wamid, waId: status.waId, reason: status.errorTitle, code: status.errorCode },
           'outbound message failed',
         );
         await markTurnFailed(status.wamid, status.errorTitle ?? 'delivery failed');
+        // A job order Meta would not deliver to an agent may be repeated later.
+        await recordAgentDeliveryFailure(status);
       }
     }
 

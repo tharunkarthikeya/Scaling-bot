@@ -61,6 +61,8 @@ export interface InboundStatus {
   status: 'sent' | 'delivered' | 'read' | 'failed';
   timestamp: Date;
   errorTitle?: string;
+  /** Meta's numeric error code on a failed status, e.g. 131049. */
+  errorCode?: number;
 }
 
 export interface ParsedWebhook {
@@ -71,6 +73,13 @@ export interface ParsedWebhook {
 type AnyRecord = Record<string, any>;
 
 const MEDIA_TYPES = new Set(['image', 'document', 'audio', 'video', 'sticker']);
+
+/** Meta's error code as a number; Meta sends a number, but a numeric string is accepted too. */
+function errorCode(raw: unknown): number | undefined {
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+  if (typeof raw === 'string' && /^\d+$/.test(raw)) return Number(raw);
+  return undefined;
+}
 
 export function parseWebhook(body: unknown): ParsedWebhook {
   const out: ParsedWebhook = { messages: [], statuses: [] };
@@ -163,6 +172,7 @@ export function parseWebhook(body: unknown): ParsedWebhook {
           status: status.status,
           timestamp: new Date(Number(status.timestamp) * 1000),
           errorTitle: status.errors?.[0]?.title,
+          errorCode: errorCode(status.errors?.[0]?.code),
         });
       }
     }
