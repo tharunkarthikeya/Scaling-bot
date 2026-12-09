@@ -903,6 +903,24 @@ export interface UploadOcr {
     /** On `wrong_document`: which document the upload appears to be, if known. */
     looksLike?: string;
   };
+
+  /**
+   * A re-run of an extraction the conversation has already moved past.
+   *
+   * Set by `npm run ocr:requeue` (`ocr/requeue-failed.ts`) on an upload whose
+   * first extraction failed because the service could not be reached. The
+   * failure path already acknowledged the file and asked the next question, so
+   * the re-run files its verdict — slot, profile, CRM sync, identity checks —
+   * and says nothing: an acknowledgement or a re-ask days later, about a
+   * question the candidate answered long ago, would only confuse them. Copied
+   * onto anything the re-run files in turn (a passport found inside a CV, a
+   * re-filed upload), so those stay quiet too.
+   */
+  backfill?: boolean;
+  /** When the re-queue script put it back in the queue. */
+  requeuedAt?: Date;
+  /** The error the first attempt failed with, kept for the record. */
+  previousError?: string;
 }
 
 /**
@@ -1397,6 +1415,10 @@ export async function ensureIndexes(): Promise<void> {
   // Job orders sent to Sourcing Hub agents (`agents/store.ts`).
   const { ensureAgentIndexes } = await import('../agents/store.js');
   await ensureAgentIndexes();
+
+  // One redirect reply per sender, line and day (`whatsapp/redirect.ts`).
+  const { ensureRedirectIndexes } = await import('../whatsapp/redirect.js');
+  await ensureRedirectIndexes();
 
   logger.info('mongodb indexes ensured');
 }

@@ -1174,6 +1174,8 @@ async function refileMisattributedUpload(params: {
   uploadId: ObjectId;
   doc: DocumentUpload;
   outcome: OcrOutcome;
+  /** A backfill re-run: the re-filed copy inherits it, so its verdict is quiet too. */
+  quiet?: boolean;
 }): Promise<string | undefined> {
   const { waId, candidateId, docType, uploadId, doc, outcome } = params;
 
@@ -1212,7 +1214,10 @@ async function refileMisattributedUpload(params: {
       ...(doc.wamid ? { wamid: doc.wamid } : {}),
       originalFilename: doc.originalFilename,
       caption: `re-filed from the ${docType} slot; the extractor read it as a ${target}`,
-      ocr: { status: willOcr ? 'queued' : 'skipped' },
+      ocr: {
+        status: willOcr ? 'queued' : 'skipped',
+        ...(params.quiet && willOcr ? { backfill: true } : {}),
+      },
     },
   });
 
@@ -1269,6 +1274,8 @@ async function fileIdentityFoundInCv(
   },
   fields: OcrField[],
   payload: unknown,
+  /** A backfill re-run of the CV: what it files is read quietly as well. */
+  quiet = false,
 ): Promise<void> {
   for (const docType of identityBehindCv(payload, fields)) {
     const record = await documentsFor(waId, docType);
@@ -1290,7 +1297,7 @@ async function fileIdentityFoundInCv(
         sha256: cv.sha256,
         ...(cv.wamid ? { wamid: cv.wamid } : {}),
         caption: `${docType} pages found inside the CV`,
-        ocr: { status: 'queued' },
+        ocr: { status: 'queued', ...(quiet ? { backfill: true } : {}) },
       },
     });
 
@@ -1460,6 +1467,10 @@ async function applySuccessfulExtraction(params: {
 }): Promise<void> {
   const { waId, docType, uploadId, candidateId, extractor, doc, outcome } = params;
 
+  // A re-run the conversation has already moved past (`UploadOcr.backfill`):
+  // everything below is filed as usual, and the candidate is told nothing.
+  const quiet = doc.ocr?.backfill === true;
+
   // Whether anything read off this file is worth keeping.
   //
   // A blurred card does not fail cleanly: the extractor returns values, and
@@ -1511,6 +1522,7 @@ async function applySuccessfulExtraction(params: {
       uploadId,
       doc,
       outcome,
+      quiet,
     });
 
     if (movedTo) {
@@ -1520,7 +1532,7 @@ async function applySuccessfulExtraction(params: {
       // is what will acknowledge it, with a verdict rather than a guess.
       //
       // A slot with no extractor has nothing coming, so it speaks for itself.
-      if (requirementFor(movedTo)?.ocr === 'none') {
+      if (!quiet && requirementFor(movedTo)?.ocr === 'none') {
         await resumeAfterDocument(candidateId, movedTo, {
           complete: true,
           verdict: 'ok',
@@ -1601,6 +1613,7 @@ async function applySuccessfulExtraction(params: {
         },
         outcome.fields,
         outcome.raw,
+        quiet,
       );
     }
 
@@ -1616,6 +1629,19 @@ async function applySuccessfulExtraction(params: {
     await recordAadhaarCoverage(candidateId, docType, outcome.fields);
 
     await runIdentityComparison(candidateId, docType);
+
+    // The failure path already acknowledged this file and asked the next
+    // question when the first attempt gave up. Acknowledging it again, or
+    // re-asking for a page, days later and out of the blue, would only confuse
+    // the candidate. Eligibility stops inside `mergeExtractedProfile` still
+    // speak: they are the decision this read would have produced on the day.
+    if (quiet) {
+      logger.info(
+        { waId, docType, uploadId: uploadId.toHexString() },
+        'backfilled extraction filed; the candidate was not messaged',
+      );
+      return;
+    }
 
     // Moves the conversation on: the acknowledgement, or the re-ask (§14).
     await resumeAfterDocument(candidateId, docType, outcome.completeness, uploadId);
@@ -1652,6 +1678,10 @@ async function applyFailedExtraction(params: {
 }): Promise<void> {
   const { waId, docType, uploadId, candidateId } = params;
 
+  // Read before the write below. A backfill that fails again leaves the
+  // conversation where the first failure already put it.
+  const quiet = (await findUpload(waId, docType, uploadId))?.ocr?.backfill === true;
+
   await updateUpload(waId, docType, uploadId, {
     'ocr.status': 'failed',
     'ocr.finishedAt': new Date(),
@@ -1669,6 +1699,7 @@ async function applyFailedExtraction(params: {
       return;
     }
     await markSlotFromOcr(candidateId, docType, 'ocr_failed');
+    if (quiet) return;
     await resumeAfterDocument(
       candidateId,
       docType,

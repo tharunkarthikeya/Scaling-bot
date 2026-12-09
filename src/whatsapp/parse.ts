@@ -51,6 +51,13 @@ export interface InboundMessage {
    * candidate actually wrote to.
    */
   phoneNumberId?: string;
+  /**
+   * The same number as people see it, digits only with the country code
+   * (`919967926889`), from the envelope's `display_phone_number`. Lets a line
+   * be named by its phone number before anyone has looked up its Meta id
+   * (`whatsapp/redirect.ts`).
+   */
+  displayPhoneNumber?: string;
   /** Present only for a message received through Meta's Groups API. */
   groupId?: string;
 }
@@ -98,6 +105,8 @@ export function parseWebhook(body: unknown): ParsedWebhook {
       const phoneNumberId = value.metadata?.phone_number_id
         ? String(value.metadata.phone_number_id)
         : undefined;
+      const displayPhoneNumber =
+        String(value.metadata?.display_phone_number ?? '').replace(/\D/g, '') || undefined;
 
       const contacts = new Map<string, { name?: string }>();
       for (const contact of value.contacts ?? []) {
@@ -115,6 +124,7 @@ export function parseWebhook(body: unknown): ParsedWebhook {
           type: 'other',
           contextWamid: msg.context?.id,
           phoneNumberId,
+          displayPhoneNumber,
           groupId: msg.group_id ? String(msg.group_id) : undefined,
           rawType: msg.type ? String(msg.type) : undefined,
         };

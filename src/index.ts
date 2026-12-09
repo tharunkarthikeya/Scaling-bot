@@ -11,6 +11,7 @@ import { reconcileCrmSync, syncCandidateToCrm } from './crm/sync.js';
 import { exportToAts } from './ats/export.js';
 import { processAgentResume } from './agents/resumes.js';
 import { processAgentHandoff } from './agents/handoff.js';
+import { processLineRedirect } from './whatsapp/redirect.js';
 import { AGENT_RESEND_SWEEP_MS, resendRefusedAgentNotices } from './agents/resend.js';
 import { ensureAtsCollections } from './ats/client.js';
 import { refreshSourcingContactNumbers } from './ats/sourcingGuard.js';
@@ -141,6 +142,10 @@ function registerWorkers(): void {
   // ever, and only on the hand-off line (`agents/handoff.ts`).
   queue.register('agent_handoff', processAgentHandoff, config.QUEUE_CONCURRENCY_CRM_SYNC);
 
+  // "For more details, please contact +91 98844 47455." on the lines that only
+  // point people elsewhere, once per sender per day (`whatsapp/redirect.ts`).
+  queue.register('line_redirect', processLineRedirect, config.QUEUE_CONCURRENCY_CRM_SYNC);
+
   // Agents' texts used to be answered here. The bot never replies to an agent
   // now (user rule, 2026-11-14) and the webhook queues no such job. A job
   // queued before this deploy is dropped unanswered.
@@ -213,6 +218,7 @@ async function main(): Promise<void> {
     queue.observe('ats_export');
     queue.observe('agent_resume');
     queue.observe('agent_handoff');
+    queue.observe('line_redirect');
     queue.observe('agent_question');
   }
 

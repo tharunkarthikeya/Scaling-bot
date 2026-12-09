@@ -202,6 +202,43 @@ const schema = z.object({
    */
   WHATSAPP_ADDITIONAL_APP_SECRETS: blankable(z.string().min(1).optional()),
 
+  /* ---------------------------------------------------------------- */
+  /* Care India Overseas - a separate business on the same Meta app     */
+  /*                                                                    */
+  /* Its WABA is subscribed to this bot's Meta app, so Meta delivers    */
+  /* its webhooks to this bot's callback. They are not ours: the bot     */
+  /* does not filter inbound by configured line, so without these a      */
+  /* Care India customer is run through Adira's candidate flow, stored   */
+  /* in Adira's database and answered from Care India's number. See      */
+  /* `whatsapp/route.ts`.                                                */
+  /*                                                                    */
+  /* IDs set, URL unset: their events are removed and dropped (logged    */
+  /* by wamid). IDs and URL set: their events are signed and forwarded   */
+  /* to the Care India backend, and a failed forward is retried by Meta. */
+  /* ---------------------------------------------------------------- */
+
+  /** Care India `phone_number_id`s, comma-separated, as Meta reports them in the envelope. */
+  CARE_INDIA_PHONE_NUMBER_IDS: blankable(z.string().min(1).optional()),
+  /**
+   * Care India WABA ids, comma-separated. `entry[].id` in the envelope.
+   *
+   * Catches the changes that carry no phone number at all - template
+   * reviews, account and quality updates - which would otherwise stay here.
+   */
+  CARE_INDIA_WABA_IDS: blankable(z.string().min(1).optional()),
+  /** The Care India backend's internal receiver, e.g. `https://bot.careindiaoverseas.com/webhook`. */
+  CARE_INDIA_WEBHOOK_URL: blankable(z.string().url().optional()),
+  /**
+   * HMAC key for `x-adira-signature-256` on forwarded deliveries.
+   *
+   * Its own secret, never the Meta app secret: the forwarded body is not the
+   * body Meta signed, and the Care India service must not hold a key that can
+   * forge Meta deliveries to Adira.
+   */
+  CARE_INDIA_WEBHOOK_SECRET: blankable(z.string().min(32).optional()),
+  /** How long one forward may take. Meta's own delivery waits on it. */
+  CARE_INDIA_FORWARD_TIMEOUT_MS: z.coerce.number().int().positive().default(5_000),
+
   WHATSAPP_GRAPH_API_VERSION: z.string().default('v25.0'),
 
   WHATSAPP_REENGAGEMENT_TEMPLATE: blankable(z.string().min(1).optional()),
@@ -295,6 +332,20 @@ const schema = z.object({
    * choice (2026-11-14). Set empty to send it on no line.
    */
   WHATSAPP_AGENT_HANDOFF_PHONE_NUMBER_ID: z.string().default('1344483985421841'),
+
+  /**
+   * Lines that only point people elsewhere (`whatsapp/redirect.ts`): anyone
+   * who writes to one is sent `WHATSAPP_REDIRECT_MESSAGE` and nothing else,
+   * at most once per sender, per line, per day (IST). Comma-separated; an
+   * entry is the line's number as people see it (with country code, spacing
+   * ignored) or its Meta phone-number id. +91 99679 26889 and +91 89257 26036
+   * by the user's request (2026-12-06). Set empty to turn it off.
+   */
+  WHATSAPP_REDIRECT_LINES: z.string().default('+91 99679 26889,+91 89257 26036'),
+  /** What a redirect line sends. Blank means this default. */
+  WHATSAPP_REDIRECT_MESSAGE: blankable(
+    z.string().min(1).default('For more details, please contact +91 98844 47455.'),
+  ),
 
 
   /**
@@ -884,6 +935,54 @@ const schema = z.object({
           `${id} has a token but is not one of the configured numbers`,
         );
         break;
+      }
+    }
+
+    // Care India's ids remove events from Adira's flow. One of Adira's own ids
+    // here would silence that Adira line, with nothing to show for it but
+    // forwards to a business that never answers - so it is refused at boot.
+    const careIndiaPhones = (env.CARE_INDIA_PHONE_NUMBER_IDS ?? '')
+      .split(',')
+      .map((id) => id.trim())
+      .filter(Boolean);
+    const careIndiaWabas = (env.CARE_INDIA_WABA_IDS ?? '')
+      .split(',')
+      .map((id) => id.trim())
+      .filter(Boolean);
+    const adiraPhones = [
+      ...named,
+      ...listed,
+      env.WHATSAPP_ATTENDANCE_PHONE_NUMBER_ID,
+      env.WHATSAPP_STAFF_NOTIFICATION_PHONE_NUMBER_ID,
+    ].filter(Boolean);
+    const adiraWabas = [
+      env.WHATSAPP_WABA_ID,
+      env.WHATSAPP_WABA_ID_SGMY,
+      env.WHATSAPP_ATTENDANCE_WABA_ID,
+    ].filter(Boolean);
+    const sharedPhone = careIndiaPhones.find((id) => adiraPhones.includes(id));
+    if (sharedPhone) {
+      missing(
+        'CARE_INDIA_PHONE_NUMBER_IDS',
+        `${sharedPhone} is also configured as an Adira line - remove it from one of the two`,
+      );
+    }
+    const sharedWaba = careIndiaWabas.find((id) => adiraWabas.includes(id));
+    if (sharedWaba) {
+      missing(
+        'CARE_INDIA_WABA_IDS',
+        `${sharedWaba} is also configured as an Adira WABA - remove it from one of the two`,
+      );
+    }
+    if (env.CARE_INDIA_WEBHOOK_URL) {
+      if (!env.CARE_INDIA_WEBHOOK_SECRET) {
+        missing('CARE_INDIA_WEBHOOK_SECRET', 'required when CARE_INDIA_WEBHOOK_URL is set');
+      }
+      if (!careIndiaPhones.length && !careIndiaWabas.length) {
+        missing(
+          'CARE_INDIA_PHONE_NUMBER_IDS',
+          'required when CARE_INDIA_WEBHOOK_URL is set - nothing would be forwarded',
+        );
       }
     }
 

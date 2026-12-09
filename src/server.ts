@@ -4,6 +4,7 @@ import { config, instanceId } from './config.js';
 import { logger } from './logger.js';
 import { verifySignature } from './whatsapp/signature.js';
 import { parseWebhook } from './whatsapp/parse.js';
+import { handOffCareIndia, splitByBusiness } from './whatsapp/route.js';
 import {
   appendTurn,
   b2bDocuments,
@@ -31,6 +32,7 @@ import { notifyAgentOfJobOrder } from './agents/notify.js';
 import { recordAgentDeliveryFailure } from './agents/resend.js';
 import { isAgentResumeMessage } from './agents/resumes.js';
 import { isAgentHandoffLine } from './agents/handoff.js';
+import { isRedirectLine } from './whatsapp/redirect.js';
 import { isSourcingWhatsAppNumber } from './ats/sourcingGuard.js';
 import { isBotSuppressedNumber } from './crm/suppression.js';
 import { isAttendanceStaffNumber } from './crm/attendance-staff.js';
@@ -247,7 +249,17 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
       return res.code(401).send({ error: 'invalid signature' });
     }
 
-    const { messages: inbound, statuses } = parseWebhook(req.body);
+    // Care India Overseas shares this Meta app, so its webhooks arrive here too.
+    // Its changes are cut out before anything below sees them and handed to its
+    // own backend (`whatsapp/route.ts`). A failed hand-off answers 503 before
+    // any of Adira's part is touched, so Meta's retry repeats nothing Adira
+    // already did. With no Care India ids configured, `adira` is `req.body`.
+    const { adira, careIndia } = splitByBusiness(req.body);
+    if (careIndia && !(await handOffCareIndia(careIndia))) {
+      return res.code(503).send({ error: 'forward failed' });
+    }
+
+    const { messages: inbound, statuses } = parseWebhook(adira);
 
     for (const msg of inbound) {
       // The official Groups API is not available to this deployment. Never let
@@ -422,6 +434,25 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
           { waId: msg.waId, wamid: msg.wamid },
           'sourcing contact inbound ignored before bot workflow',
         );
+        continue;
+      }
+
+      // Lines that only point people elsewhere (user request, 2026-12-06):
+      // anyone writing to +91 99679 26889 or +91 89257 26036 is sent "For more
+      // details, please contact +91 98844 47455.", once per sender per day,
+      // and nothing else happens — no candidate conversation, no stored turn,
+      // no attachment capture, no read receipt (staff read these chats in the
+      // WhatsApp Business app, where a bot receipt would mark them read before
+      // anyone saw them). Suppressed numbers, staff and Sourcing Hub contacts
+      // were already turned away above. See `whatsapp/redirect.ts`.
+      if (isRedirectLine(msg)) {
+        if (await claimEvent(msg.wamid)) {
+          await queue.enqueue(
+            'line_redirect',
+            { waId: msg.waId, wamid: msg.wamid, phoneNumberId: msg.phoneNumberId },
+            { key: `line-redirect-${msg.wamid}` },
+          );
+        }
         continue;
       }
 

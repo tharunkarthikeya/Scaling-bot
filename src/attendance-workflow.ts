@@ -74,10 +74,16 @@ export function attendanceLineId(): string {
  *
  * It does **not** make the line staff-only. Non-staff senders go on to
  * candidate processing either way — see `offerAttendanceHelp`.
+ *
+ * Naming the attendance number is what sets it aside, whatever the primary
+ * number is. This used to also require the two to differ, and production has
+ * both set to the attendance number: so the help was switched off there, and on
+ * 2026-12-09 a location shared after the ten-minute window drew no reply at
+ * all. Only staff are ever answered here, and staff get nothing from the
+ * candidate workflow on any line, so the answer is never noise.
  */
 export function attendanceLineIsDedicated(): boolean {
-  const attendance = config.WHATSAPP_ATTENDANCE_PHONE_NUMBER_ID;
-  return !!attendance && attendance !== config.WHATSAPP_PHONE_NUMBER_ID;
+  return !!config.WHATSAPP_ATTENDANCE_PHONE_NUMBER_ID;
 }
 
 export type AttendanceOutcome =

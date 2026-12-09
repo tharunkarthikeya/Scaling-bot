@@ -91,6 +91,16 @@ export interface JobPayloads {
     staffName?: string;
     staffPhone?: string;
   };
+  /**
+   * A message to a line that only points people elsewhere
+   * (`whatsapp/redirect.ts`): it may earn the sender the one redirect reply
+   * they can get that day.
+   */
+  line_redirect: {
+    waId: string;
+    wamid: string;
+    phoneNumberId?: string;
+  };
   agent_resume: {
     waId: string;
     wamid: string;

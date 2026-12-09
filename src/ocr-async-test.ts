@@ -568,6 +568,83 @@ await check('the ledger mirrors the job for operators', async () => {
   assert.equal(row?.ocrMode, 'passport');
 });
 
+/**
+ * The re-queue after an outage (`npm run ocr:requeue`). The failure path has
+ * already acknowledged the file and moved the conversation on, so a backfilled
+ * extraction must fill the profile and say nothing. The control run, the same
+ * upload without the flag, proves the count would have caught a message.
+ */
+async function outboundTurns(waId: string): Promise<number> {
+  const sessions = await messages().find({ waId }).toArray();
+  return sessions
+    .flatMap((s) => (s as unknown as { turns?: Array<{ direction: string }> }).turns ?? [])
+    .filter((t) => t.direction === 'outbound').length;
+}
+
+async function seedFailedAadhaar(waId: string, backfill: boolean) {
+  const seeded = await seed({ waId, docType: 'aadhaar', filename: 'aadhaar.pdf' });
+  await candidates().updateOne(
+    { _id: seeded.candidateId },
+    {
+      $set: {
+        consent: { given: true, at: new Date(), source: 'whatsapp_chat' },
+        'documents.aadhaar': {
+          status: 'ocr_failed',
+          documentId: seeded.uploadId,
+          askedCount: 1,
+          updatedAt: new Date(),
+        },
+      },
+    },
+  );
+  // What the re-queue script leaves behind: queued again, due now, attempts reset.
+  await storedDocuments().updateOne(
+    { waId },
+    {
+      $set: {
+        'aadhaar.uploads.$[u].ocr': {
+          status: 'queued',
+          attempts: 0,
+          nextPollAt: new Date(),
+          ...(backfill
+            ? {
+                backfill: true,
+                requeuedAt: new Date(),
+                previousError: 'submission failed after 5 attempts: fetch failed',
+              }
+            : {}),
+        },
+      },
+    },
+    { arrayFilters: [{ 'u.uploadId': seeded.uploadId }] },
+  );
+  return seeded;
+}
+
+await check('a backfilled extraction fills the profile and sends the candidate nothing', async () => {
+  const waId = '919000200077';
+  const { candidateId, uploadId } = await seedFailedAadhaar(waId, true);
+
+  const done = await settle(waId, 'aadhaar', uploadId);
+  assert.equal(done?.ocr?.status, 'done', `ended as ${done?.ocr?.status}`);
+  assert.equal(done?.ocr?.backfill, true, 'the backfill marker was lost');
+  assert.ok((done?.ocr?.fields?.length ?? 0) > 0, 'no fields were stored');
+
+  const candidate = await candidates().findOne({ _id: candidateId });
+  assert.equal(candidate?.documents?.aadhaar?.status, 'ocr_done', 'slot not updated from the verdict');
+  assert.ok(candidate?.profile?.dateOfBirth, 'date of birth was not filed onto the profile');
+  assert.equal(await outboundTurns(waId), 0, 'the candidate was messaged');
+});
+
+await check('control: the same upload without the marker does message the candidate', async () => {
+  const waId = '919000200078';
+  const { uploadId } = await seedFailedAadhaar(waId, false);
+
+  const done = await settle(waId, 'aadhaar', uploadId);
+  assert.equal(done?.ocr?.status, 'done', `ended as ${done?.ocr?.status}`);
+  assert.ok((await outboundTurns(waId)) > 0, 'nothing was sent, so the quiet check proves nothing');
+});
+
 console.log(
   failures.length
     ? `\n\x1b[31m${failures.length} of ${passed + failures.length} checks failed\x1b[0m\n` +
