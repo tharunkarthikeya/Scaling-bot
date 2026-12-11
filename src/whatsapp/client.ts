@@ -589,11 +589,28 @@ export async function sendSlaAlertTemplate(
 }
 
 /**
- * Tells one Sourcing Hub agent about a new job order, from the agent line.
+ * The `template` of a job order message, as Meta is asked to send it.
  *
  * The approved template has an image header followed by the body; parameter
- * order is fixed by `agentJobOrderParameters` in `agents/notify.ts`. The line is
- * required, not defaulted: see `WHATSAPP_AGENT_PHONE_NUMBER_ID`.
+ * order is fixed by `agentJobOrderParameters` in `agents/notify.ts`. Also what
+ * the CRM's inbox is told was sent (`crm/inbox-history.ts`), so the two cannot
+ * drift apart.
+ */
+export function agentJobOrderTemplate(name: string, parameters: string[], imageUrl: string) {
+  return {
+    name,
+    language: { code: config.WHATSAPP_AGENT_JOB_ORDER_TEMPLATE_LANG },
+    components: [
+      { type: 'header', parameters: [{ type: 'image', image: { link: imageUrl } }] },
+      { type: 'body', parameters: parameters.map((text) => ({ type: 'text', text })) },
+    ],
+  };
+}
+
+/**
+ * Tells one Sourcing Hub agent about a new job order, from the agent line.
+ *
+ * The line is required, not defaulted: see `WHATSAPP_AGENT_PHONE_NUMBER_ID`.
  */
 export async function sendAgentJobOrderTemplate(
   to: string,
@@ -618,14 +635,7 @@ export async function sendAgentJobOrderTemplate(
       messaging_product: 'whatsapp',
       to,
       type: 'template',
-      template: {
-        name,
-        language: { code: config.WHATSAPP_AGENT_JOB_ORDER_TEMPLATE_LANG },
-        components: [
-          { type: 'header', parameters: [{ type: 'image', image: { link: imageUrl } }] },
-          { type: 'body', parameters: parameters.map((text) => ({ type: 'text', text })) },
-        ],
-      },
+      template: agentJobOrderTemplate(name, parameters, imageUrl),
     },
     line,
     // The one send a Sourcing Hub agent may get.

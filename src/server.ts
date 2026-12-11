@@ -35,6 +35,7 @@ import { isRedirectLine } from './whatsapp/redirect.js';
 import { isSourcingWhatsAppNumber } from './ats/sourcingGuard.js';
 import { isBotSuppressedNumber } from './crm/suppression.js';
 import { relayToInbox } from './crm/inbox-relay.js';
+import { inboxHistoryFor, sendingLines } from './crm/inbox-history.js';
 import { isAttendanceStaffNumber } from './crm/attendance-staff.js';
 import { purgeCrmCandidateData } from './privacy/purge.js';
 import {
@@ -732,6 +733,19 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
       ]);
 
       return { candidate, documents, transcript };
+    });
+
+    /**
+     * What the bot said to one person before the CRM's inbox got a copy of
+     * everything it sends, for that inbox (`crm/inbox-history.ts`). Without a
+     * number: the numbers the bot sends from. Read only.
+     */
+    app.get('/api/inbox-history', async () => ({ lines: sendingLines() }));
+
+    app.get('/api/inbox-history/:waId', async (req, res) => {
+      const waId = String((req.params as { waId?: string }).waId ?? '').replace(/\D/g, '');
+      if (!waId) return res.code(400).send({ error: 'waId must be a phone number' });
+      return inboxHistoryFor(waId);
     });
 
     /**
