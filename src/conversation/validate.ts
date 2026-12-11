@@ -189,5 +189,10 @@ export function validateCopy(): void {
   checkInteractive('reminder', copy.REMINDER);
   checkInteractive('expired option', copy.OPTION_EXPIRED);
   checkInteractive('answer did not fit the question', copy.ANSWER_NOT_RIGHT);
+  // Leads that ride on the same message as the question they introduce.
+  checkInteractive('greeting at an open question', copy.GREETING_CONTINUE);
+  checkInteractive('typed reply to a settled question', copy.CONTINUE_BELOW);
+  checkInteractive('message of a kind the bot cannot read', copy.UNSUPPORTED_MESSAGE);
+  checkInteractive('words where a document was asked for', copy.DOCUMENT_NEEDS_FILE);
   checkInteractive('"Other" menu prompt', copy.OTHER_PROMPT);
 }

@@ -370,6 +370,31 @@ export const TUNABLES = {
   /** Stop chasing a document after this many asks. */
   maxAsksPerDocument: 2,
   /**
+   * How close together uploads to one identity slot must arrive to be read as
+   * pages of one document rather than as one file replacing another.
+   *
+   * A passport is two pages and people photograph them separately: the photo
+   * page, then the address page, seconds apart. Both land in the passport slot
+   * and the second used to simply replace the first — so the page with the
+   * number on it was discarded, the address page was judged on its own, and the
+   * candidate was told a clear passport was too unclear to read.
+   *
+   * Fifteen minutes is far longer than a burst needs and that is deliberate: a
+   * slow connection can put minutes between two photos sent together. The
+   * window is also cut off at the slot's last re-ask, so a file sent *after*
+   * being told "send it again" is never grouped with the one that was refused.
+   */
+  uploadBurstWindowMinutes: 15,
+  /**
+   * How soon after one file a second one to the same slot goes unacknowledged.
+   *
+   * "One minute — I am looking at the pages" covers every page sent in the same
+   * breath, and was being repeated once per photo. Much shorter than the burst
+   * window on purpose: somebody who sends the file again three minutes later
+   * because nothing has happened yet is owed a sign that it arrived.
+   */
+  uploadAckQuietSeconds: 120,
+  /**
    * The same, for the B2B branch (§2) — which does not stop chasing.
    *
    * A candidate's identity document is optional and staff can collect it on a

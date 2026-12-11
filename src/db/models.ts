@@ -726,6 +726,26 @@ export interface CandidateDoc {
   /** Meta's 24-hour customer service window. Outside it, only templates may be sent. */
   windowExpiresAt?: Date;
   lastInboundAt?: Date;
+  /**
+   * What the record looked like when the inbound message now being handled
+   * arrived, kept so a retried turn decides the same way the first try did.
+   *
+   * `lastInboundAt` and the sending line are overwritten at the top of every
+   * turn, and both are also what the turn then reads to decide whether the
+   * candidate has come back after a gap, or moved to another number, and is
+   * owed "continue or start again?". A turn that failed after those writes was
+   * retried by the queue against a record that already said "a message arrived
+   * a second ago, on this line" — so the retry skipped the offer and read a
+   * returning candidate's "Hi" as an answer to a question from last week.
+   */
+  inboundMark?: {
+    /** The message this snapshot belongs to. */
+    wamid: string;
+    /** `lastInboundAt` as it stood before this message. */
+    previousInboundAt?: Date;
+    /** Whether this message arrived on a different number from the last one. */
+    lineChanged: boolean;
+  };
   lastOutboundAt?: Date;
   /**
    * The first inbound event that won the atomic right to start this conversation.
@@ -771,6 +791,16 @@ export interface MessageDoc {
   /** Meta's message id. Unique per direction; used for inbound idempotency. */
   wamid?: string;
   type: 'text' | 'image' | 'document' | 'audio' | 'video' | 'template' | 'interactive' | 'other';
+  /**
+   * Meta's own name for the message, where it says more than `type` does.
+   *
+   * `type` folds everything the bot cannot read into `other`: a sticker, a
+   * contact card, a view-once photo (`unsupported`) and a reaction all arrive
+   * looking the same. They are not the same thing to reply to — a thumbs-up on
+   * the bot's own message wants no reply at all — and this is the only field
+   * that tells them apart.
+   */
+  rawType?: string;
   text?: string;
   /** For an interactive reply, the stable option id the candidate tapped. */
   replyId?: string;
@@ -893,9 +923,23 @@ export interface UploadOcr {
    */
   inspection?: { readable: boolean; pages?: number; problem?: string };
 
+  /**
+   * Set while this upload's verdict is being kept back.
+   *
+   * A passport sent as two photos is two uploads to one slot, and the second —
+   * the address page, usually — reads as "no passport number found" on its own.
+   * Acting on that while the photo page is still with the extractor told a
+   * candidate who had sent a perfectly good passport that it was too unclear to
+   * read. The verdict is stored and the slot left waiting until the other page
+   * has been read too. See `settleBurst` in `ocr/veris.ts`.
+   */
+  heldAt?: Date;
+
   /** Document-completeness verdict (§14). Separate from extraction confidence. */
   completeness?: {
     complete: boolean;
+    /** Which re-ask an unusable upload earns. Absent on rows older than the field. */
+    verdict?: 'ok' | 'pages' | 'unreadable' | 'empty' | 'wrong_document';
     /** Plain-language problems to quote back to the candidate. */
     problems: string[];
     /** Page numbers to re-request, when the extractor can tell us. */
@@ -960,6 +1004,16 @@ export interface DocumentUpload {
    * candidate's current CV the moment the real one was moved out from under it.
    */
   refiledTo?: string;
+  /**
+   * The upload this one is a further page of.
+   *
+   * Set when several photos were sent to one slot together and another of them
+   * turned out to be the page that could be read. This one is kept (§22) and is
+   * not a replaced version of anything: it is the address page that came with
+   * the photo page, and `supersededAt` is set alongside only so that everything
+   * reading "the current upload" finds the page with the details on it.
+   */
+  supplementTo?: ObjectId;
   ocr?: UploadOcr;
   createdAt: Date;
   updatedAt: Date;
@@ -1884,6 +1938,69 @@ export async function currentUpload(
     [];
 
   return [...uploads].reverse().find((upload) => !upload.supersededAt && !upload.refiledTo);
+}
+
+/** Every upload in a section, oldest first, superseded ones included. */
+export async function sectionUploads(waId: string, docType: string): Promise<DocumentUpload[]> {
+  const section = sectionFor(docType);
+  const record = await documentStoreFor(docType).findOne(
+    { waId },
+    { projection: { [`${section}.uploads`]: 1 } },
+  );
+  return (
+    (record as unknown as Record<string, DocumentSection | undefined> | null)?.[section]?.uploads ??
+    []
+  );
+}
+
+/**
+ * Makes one upload the current version of its section, in place of a later one.
+ *
+ * For several photos sent to one slot together, where the page that could be
+ * read is not the last one that arrived. Arrival order is an accident of which
+ * photo the candidate tapped first; which page carries the details is not. The
+ * later uploads stay on file (§22) and are marked as further pages of this one
+ * rather than as versions it replaced.
+ */
+export async function promoteUpload(
+  waId: string,
+  docType: string,
+  uploadId: ObjectId,
+): Promise<void> {
+  const section = sectionFor(docType);
+  const store = documentStoreFor(docType);
+  const now = new Date();
+
+  // Everything else still marked current becomes a further page of this one.
+  await store.updateOne(
+    { waId, [`${section}.uploads.0`]: { $exists: true } },
+    {
+      $set: {
+        updatedAt: now,
+        [`${section}.uploads.$[other].supersededAt`]: now,
+        [`${section}.uploads.$[other].supplementTo`]: uploadId,
+        [`${section}.uploads.$[other].updatedAt`]: now,
+      },
+    },
+    {
+      arrayFilters: [
+        {
+          'other.uploadId': { $ne: uploadId },
+          'other.supersededAt': { $exists: false },
+          'other.refiledTo': { $exists: false },
+        },
+      ],
+    },
+  );
+
+  await store.updateOne(
+    { waId, [`${section}.uploads.0`]: { $exists: true } },
+    {
+      $unset: { [`${section}.uploads.$[u].supersededAt`]: '' },
+      $set: { updatedAt: now, [`${section}.uploads.$[u].updatedAt`]: now },
+    },
+    { arrayFilters: [{ 'u.uploadId': uploadId }] },
+  );
 }
 
 /* ------------------------------------------------------------------ */

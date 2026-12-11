@@ -39,6 +39,11 @@ export type Interpretation =
   /** About the question we asked, but not an answer to it. See `respond.ts`. */
   | { kind: 'related'; raw: string }
   | { kind: 'unclear'; raw: string }
+  /**
+   * Nothing but a greeting. Not an attempt at an answer, so it is never scored
+   * as a failed one — see `isGreeting`.
+   */
+  | { kind: 'greeting'; raw: string }
   /** The model could not be reached. Nobody's fault but ours — never counted. */
   | { kind: 'unavailable'; raw: string };
 
@@ -121,6 +126,70 @@ const NEGATIVE = new Set(
 );
 
 /**
+ * Greetings, in the languages and spellings candidates actually send them.
+ *
+ * Passed through `normalise` like the yes/no sets, so capitals, punctuation and
+ * an emoji tacked on the end do not matter. Latin greetings with letters held
+ * down ("hiii", "hellooo") are caught by `STRETCHED_GREETING` instead of being
+ * listed one by one.
+ *
+ * Kept to words that are only ever a greeting. "GM" is a job title and "Salam"
+ * is a name, and both are things the flow asks for.
+ */
+const GREETINGS = new Set(
+  [
+    'hi', 'hello', 'helo', 'hlo', 'hllo', 'hey', 'heya', 'hie', 'hi there', 'hello there',
+    'good morning', 'good afternoon', 'good evening', 'good night', 'gud morning',
+    'gud mrng', 'good mrng',
+    'vanakkam', 'vanakam', 'vanakkam sir', 'namaste', 'namasthe', 'namaskar',
+    'namaskaram', 'namaskara', 'assalamu alaikum', 'assalamualaikum',
+    'வணக்கம்', 'ஹாய்', 'ஹலோ', 'ஹெலோ',
+    'नमस्ते', 'नमस्कार', 'हाय', 'हेलो', 'हैलो', 'हेल्लो',
+    'నమస్కారం', 'నమస్తే', 'హాయ్', 'హలో', 'హెలో',
+    'നമസ്കാരം', 'നമസ്തേ', 'ഹായ്', 'ഹലോ', 'ഹെലോ',
+  ].map(normalise),
+);
+
+/** "hii", "hellooo", "heyy" — a Latin greeting with its letters held down. */
+const STRETCHED_GREETING = /^(?:h+i+|h+e+l+l*o+|h+l+o+|h+e+y+)$/;
+
+/**
+ * "Hai" — how "Hi" is very often typed in South India, and also the Hindi for
+ * "there is". Read as a greeting only where the question could not be answered
+ * with a yes, so "passport hai?" → "hai" is still left for the model to read.
+ */
+const HAI = /^h+a+i+$/;
+
+/** Who the greeting was addressed to, which changes nothing about what it is. */
+const GREETING_ADDRESSEE =
+  /\s+(?:sir|madam|mam|maam|ma am|bro|brother|anna|akka|ji|team|dear|friend|all|there)$/;
+
+/**
+ * Whether a message is a greeting and nothing else.
+ *
+ * Decided by comparison, never by the model, for the same reason the yes/no
+ * sets are: "Hi" is the single commonest message the bot receives, and what it
+ * means does not depend on the question that happens to be open. Left to the
+ * classifier it came back `unclear` or `related` as often as `unrelated`, and
+ * the first two told a candidate who had said hello that their message "could
+ * not be used as an answer".
+ *
+ * Whole-message only. "Hi, I am a welder with 6 years experience" is an answer
+ * that starts politely, and it goes to the interpreter like any other.
+ */
+export function isGreeting(text: string, options: { allowHai?: boolean } = {}): boolean {
+  let spoken = normalise(text);
+  if (!spoken || spoken.length > 40) return false;
+
+  // "hello sir", "hi madam ji".
+  for (let i = 0; i < 2; i++) spoken = spoken.replace(GREETING_ADDRESSEE, '');
+
+  if (GREETINGS.has(spoken)) return true;
+  if (STRETCHED_GREETING.test(spoken)) return true;
+  return options.allowHai === true && HAI.test(spoken);
+}
+
+/**
  * Commands that work at any point in the conversation (§22, §23, §24).
  *
  * Checked before the current question, because a candidate typing DELETE while
@@ -178,6 +247,13 @@ function resolveLocally(params: InterpretParams): Interpretation | undefined {
   if (UPDATE_WORDS.test(raw)) return { kind: 'command', command: 'update', raw };
   if (DELETE_WORDS.test(raw)) return { kind: 'command', command: 'delete', raw };
   if (asksForStaff(raw)) return { kind: 'staff', reason: 'asked for a person' };
+
+  // A greeting is a greeting whatever question is open, including one that
+  // takes typed text — "Hi" at the name question is not somebody called Hi.
+  // "Hai" is the exception: it is "yes, there is" in Hindi, so it is only taken
+  // as hello where the question has no yes to give.
+  const offersYes = choices.some((c) => c.id === 'yes');
+  if (isGreeting(raw, { allowHai: !offersYes })) return { kind: 'greeting', raw };
 
   if (!choices.length) return undefined;
 

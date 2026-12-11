@@ -479,6 +479,10 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
         direction: 'inbound',
         wamid: msg.wamid,
         type: msg.type === 'location' ? 'other' : msg.type,
+        // Meta's own name for it. `type` folds a sticker, a contact card, a
+        // view-once photo and a reaction into `other`, and the engine has to
+        // tell a reaction from the rest: it is the one that wants no reply.
+        ...(msg.rawType ? { rawType: msg.rawType } : {}),
         text: msg.text,
         // The tapped option id and the message it came from. Both are parsed
         // from the webhook and both must be persisted: the worker reads this

@@ -1067,6 +1067,82 @@ export const UNCLEAR: Localised = {
   ml: 'സോറി, അത് ഉത്തരമായി എടുക്കാൻ പറ്റിയില്ല. താഴെയുള്ള ചോദ്യത്തിന് മറുപടി തരൂ.',
 };
 
+/**
+ * A greeting sent while a question is open.
+ *
+ * "Hi" is not an attempt at an answer, and it used to be scored as a failed
+ * one: the candidate was told "Sorry, I could not use that as an answer" for
+ * saying hello. It is recognised by comparison (`interpret.ts`), never counted
+ * against them, and met with this instead, with the open question underneath.
+ *
+ * It says nothing about a registration, because the same line leads a menu and
+ * a tracking question as well as a registration step.
+ */
+export const GREETING_CONTINUE: Localised = {
+  en: 'Hello! Please reply to the question below to continue.',
+  ta: 'வணக்கம்! தொடர, கீழே உள்ள கேள்விக்குப் பதிலளிக்கவும்.',
+  hi: 'नमस्ते! आगे बढ़ने के लिए नीचे दिए गए सवाल का जवाब दें।',
+  te: 'నమస్కారం! కొనసాగించడానికి కింద ఉన్న ప్రశ్నకు జవాబు ఇవ్వండి.',
+  ml: 'നമസ്കാരം! തുടരാൻ താഴെയുള്ള ചോദ്യത്തിന് മറുപടി തരൂ.',
+};
+
+/**
+ * Leads the next question when a typed message arrived for one that is already
+ * settled — a document the flow has stopped waiting for, say.
+ *
+ * Nothing was wrong with what they wrote; there was simply no open question for
+ * it to answer. Apologising for not being able to use it, above a question it
+ * was never about, read as the bot rejecting them twice over.
+ */
+export const CONTINUE_BELOW: Localised = {
+  en: 'Let us continue. Please reply to the question below.',
+  ta: 'தொடரலாம். கீழே உள்ள கேள்விக்குப் பதிலளிக்கவும்.',
+  hi: 'आगे बढ़ते हैं। कृपया नीचे दिए गए सवाल का जवाब दें।',
+  te: 'ముందుకు వెళ్దాం. దయచేసి కింద ఉన్న ప్రశ్నకు జవాబు ఇవ్వండి.',
+  ml: 'നമുക്ക് തുടരാം. താഴെയുള്ള ചോദ്യത്തിന് മറുപടി തരൂ.',
+};
+
+/**
+ * A message the bot has no way to read: a sticker, a contact card, a location
+ * pin, a view-once photo, anything Meta delivers as `unsupported`.
+ *
+ * These arrive with no text and no file, and used to fall through to the
+ * interpreter as an empty reply — "That does not answer this question", said to
+ * somebody who had not been able to answer in a form we accept. This says what
+ * the actual problem is and what will work, and is never counted as a miss.
+ *
+ * "Photo or PDF" matters most at a document question, where a view-once photo
+ * of a passport is the commonest thing to land here.
+ */
+export const UNSUPPORTED_MESSAGE: Localised = {
+  en: 'I cannot open that kind of message here. Please reply with text, or send an ordinary photo or PDF.',
+  ta: 'அந்த வகைச் செய்தியை இங்கே திறக்க முடியவில்லை. உரையாகப் பதிலளிக்கவும், அல்லது சாதாரண புகைப்படம் / PDF அனுப்பவும்.',
+  hi: 'इस तरह का मैसेज यहाँ नहीं खुल पाता। कृपया टेक्स्ट में जवाब दें, या सामान्य फ़ोटो / PDF भेजें।',
+  te: 'ఆ రకమైన మెసేజ్‌ను ఇక్కడ తెరవలేకపోతున్నాం. దయచేసి టెక్స్ట్‌లో జవాబు ఇవ్వండి, లేదా మామూలు ఫోటో / PDF పంపండి.',
+  ml: 'ആ തരം മെസേജ് ഇവിടെ തുറക്കാൻ പറ്റില്ല. ടെക്സ്റ്റ് ആയി മറുപടി തരൂ, അല്ലെങ്കിൽ സാധാരണ ഫോട്ടോ / PDF അയക്കൂ.',
+};
+
+/**
+ * Words sent where a document was asked for, that are neither "later" nor "I do
+ * not have it".
+ *
+ * "Ok", "sending", "this is my passport" typed ahead of the photo are not wrong
+ * answers and were being told they were: "That does not answer this question.
+ * Please read it once more and reply." What the step wants is a file, so this
+ * says so, and names the two things that can be typed instead.
+ *
+ * The quoted phrases are the labels of `DOCUMENT_FALLBACKS` in `flow.ts`, word
+ * for word, so a candidate who types what they are shown is matched by
+ * comparison rather than by a model.
+ */
+export const DOCUMENT_NEEDS_FILE: Localised = {
+  en: 'This step needs the document itself. Please send it as a photo or PDF. If you cannot send it now, reply "I will send it later"; if you do not have one, reply "I do not have it".',
+  ta: 'இந்தக் கேள்விக்கு ஆவணத்தையே அனுப்ப வேண்டும் — புகைப்படமாகவோ PDF ஆகவோ அனுப்பவும். இப்போது அனுப்ப முடியாவிட்டால் "பிறகு அனுப்புகிறேன்" என்றும், ஆவணம் இல்லையென்றால் "என்னிடம் இல்லை" என்றும் பதிலளிக்கவும்.',
+  hi: 'इस सवाल के लिए दस्तावेज़ ही भेजना है — फ़ोटो या PDF के रूप में भेजें। अभी नहीं भेज सकते तो "बाद में भेजूँगा" लिखें, और दस्तावेज़ नहीं है तो "मेरे पास नहीं है" लिखें।',
+  te: 'ఈ ప్రశ్నకు డాక్యుమెంట్‌నే పంపాలి — ఫోటో లేదా PDF గా పంపండి. ఇప్పుడు పంపలేకపోతే "నేను దీన్ని తర్వాత పంపిస్తాను" అని, డాక్యుమెంట్ లేకపోతే "నా దగ్గర ఇది లేదు" అని రాయండి.',
+  ml: 'ഈ ചോദ്യത്തിന് ഡോക്യുമെന്റ് തന്നെ അയക്കണം — ഫോട്ടോ ആയോ PDF ആയോ അയക്കൂ. ഇപ്പോൾ അയക്കാൻ പറ്റില്ലെങ്കിൽ "ഞാൻ അത് പിന്നീട് അയക്കാം" എന്നും, ഡോക്യുമെന്റ് ഇല്ലെങ്കിൽ "എന്റെ കയ്യിൽ അതില്ല" എന്നും എഴുതൂ.',
+};
+
 /** Asked when a B2B document still cannot be stored after repeated attempts. */
 export const STUCK: Localised = {
   en: 'I still could not save that document. Please upload a clear image or PDF and try again.',

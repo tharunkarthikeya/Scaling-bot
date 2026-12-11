@@ -12,8 +12,10 @@ import {
   findUpload,
   flattenUploads,
   markUploadRefiled,
+  promoteUpload,
   releaseExtraction,
   restoreCurrentUpload,
+  sectionUploads,
   updateUpload,
   type DocumentUpload,
   type DueExtraction,
@@ -1439,6 +1441,379 @@ export async function processOcrJob(payload: {
 /* Terminal handling, shared by both paths                             */
 /* ------------------------------------------------------------------ */
 
+/* ------------------------------------------------------------------ */
+/* Several photos, one document                                        */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Slots whose document is routinely sent as more than one photo.
+ *
+ * A passport is the photo page and the address page. An Aadhaar is a front and
+ * a back. People photograph them separately and send them together, and every
+ * one of those photos lands in the slot the bot last asked for.
+ *
+ * Candidate slots only. The B2B branch asks for each side by name, one at a
+ * time, so its files are never ambiguous in this way.
+ */
+const PAGED_SLOTS: ReadonlySet<string> = new Set(['passport', 'aadhaar']);
+
+/** What to do with a verdict that has just landed. */
+type BurstDecision =
+  /** The slot holds this upload: act on its verdict, as always. */
+  | { kind: 'speak' }
+  /** Act on this upload's read instead, and file it as the document. */
+  | { kind: 'promote'; upload: DocumentUpload; quiet: boolean }
+  /** Unusable, but another page of the same burst is still with the extractor. */
+  | { kind: 'wait' }
+  /** The last page has landed and none could be read: the held verdict speaks. */
+  | { kind: 'release'; upload: DocumentUpload }
+  /** Not what the slot holds, and nothing is waiting on it. */
+  | { kind: 'drop' };
+
+const inFlight = (upload: DocumentUpload): boolean =>
+  upload.ocr?.status === 'queued' || upload.ocr?.status === 'running';
+
+/** A finished read that was good enough to keep — which is why its fields are still there. */
+const readUsably = (upload: DocumentUpload): boolean =>
+  upload.ocr?.status === 'done' &&
+  upload.ocr.completeness?.complete === true &&
+  (upload.ocr.fields?.length ?? 0) > 0;
+
+/**
+ * Decides which verdict speaks for a slot when more than one file was sent to it.
+ *
+ * The rule this replaces was "the newest file is the document, and every older
+ * verdict is ignored". That is right for a retake — a clearer photo of the same
+ * page — and wrong for pages. A candidate asked for their passport sent the
+ * photo page and then the address page, as two photos, seconds apart: the
+ * address page replaced the photo page in the slot, the read of the photo page
+ * was thrown away as stale, the address page was judged alone — no passport
+ * number on it, naturally — and the candidate was told a clear, complete
+ * passport "is not clear enough to read. Please send it again in good light".
+ *
+ * So, for the slots in `PAGED_SLOTS`, files that arrived together are treated
+ * as pages of one document, and the document is whichever page could be read:
+ *
+ *   - a usable read of the file the slot holds speaks at once, as before;
+ *   - an unusable one looks at the other pages first. If one of them read
+ *     properly it becomes the document and this one is kept as a further page.
+ *     If one is still being read the verdict is held until it lands;
+ *   - an older page landing usable settles a held verdict in its favour, and
+ *     an older page landing unusable releases the held verdict once nothing
+ *     else is outstanding — so "send it again" is said once, about the lot,
+ *     and only when no page could be read.
+ *
+ * "Together" means inside `uploadBurstWindowMinutes` of one another and after
+ * the slot was last asked for. The second half matters: a photo sent in reply
+ * to "that was not clear, send it again" is a retake, and is never grouped with
+ * the file it is retaking.
+ *
+ * Decides and nothing else — the callers do the writing. Called under the
+ * candidate lock, after the landing's own status has been stored.
+ */
+async function settleBurst(params: {
+  waId: string;
+  candidateId: ObjectId;
+  docType: string;
+  uploadId: ObjectId;
+  /** Whether the read that just landed is a complete, usable one. */
+  usable: boolean;
+  /** Whether it did not land at all — the extraction itself failed. */
+  failed: boolean;
+}): Promise<BurstDecision> {
+  const { waId, candidateId, docType, uploadId } = params;
+
+  const isCurrent = await uploadStillCurrent(candidateId, docType, uploadId);
+  const plain: BurstDecision = isCurrent ? { kind: 'speak' } : { kind: 'drop' };
+
+  if (!PAGED_SLOTS.has(docType)) return plain;
+
+  const candidate = await findConversationById(candidateId);
+  const slot = candidate?.documents?.[docType];
+  if (!candidate || !slot) return plain;
+
+  const uploads = (await sectionUploads(waId, docType)).filter((u) => !u.refiledTo);
+  const self = uploads.find((u) => u.uploadId.equals(uploadId));
+  if (!self) return plain;
+
+  const askedAt = slot.lastAskedAt?.getTime() ?? 0;
+  const windowMs = TUNABLES.uploadBurstWindowMinutes * 60_000;
+  const sentWith = (anchor: DocumentUpload) => (u: DocumentUpload) =>
+    !u.uploadId.equals(anchor.uploadId) &&
+    u.createdAt.getTime() >= askedAt &&
+    Math.abs(u.createdAt.getTime() - anchor.createdAt.getTime()) <= windowMs;
+
+  if (isCurrent) {
+    if (params.usable) return { kind: 'speak' };
+
+    const pages = uploads.filter(sentWith(self));
+
+    // Newest first: of two pages that both read, the later is the likelier
+    // retake of the earlier.
+    const good = [...pages].reverse().find(readUsably);
+    if (good) return { kind: 'promote', upload: good, quiet: false };
+
+    // A failed extraction is not a verdict worth holding. It is acknowledged
+    // and passed to staff exactly as before; a page that reads later is filed
+    // quietly behind it (below).
+    if (!params.failed && pages.some(inFlight)) return { kind: 'wait' };
+
+    return { kind: 'speak' };
+  }
+
+  // Not what the slot holds. It only matters if the file that *is* held was
+  // sent with it and has not been able to settle the slot on its own.
+  const held = slot.documentId
+    ? uploads.find((u) => u.uploadId.equals(slot.documentId!))
+    : undefined;
+  if (!held || !sentWith(held)(self)) return { kind: 'drop' };
+
+  const waiting = !!held.ocr?.heldAt;
+
+  if (params.usable) {
+    if (waiting) return { kind: 'promote', upload: self, quiet: false };
+    // The held file's extraction failed and the conversation has already moved
+    // on with "received, a person will check it". This page did read, so its
+    // details are filed — and nothing more is said about a document the
+    // candidate has already been thanked for.
+    if (held.ocr?.status === 'failed') return { kind: 'promote', upload: self, quiet: true };
+    return { kind: 'drop' };
+  }
+
+  if (!waiting) return { kind: 'drop' };
+
+  const outstanding = uploads.filter(sentWith(held)).some(inFlight);
+  return outstanding ? { kind: 'drop' } : { kind: 'release', upload: held };
+}
+
+/** An upload's stored extraction, in the shape a fresh one arrives in. */
+function storedOutcome(upload: DocumentUpload): OcrOutcome {
+  const ocr = upload.ocr;
+  const complete = ocr?.completeness?.complete === true;
+  return {
+    raw: ocr?.raw,
+    fields: ocr?.fields ?? [],
+    confidence: ocr?.confidence ?? null,
+    needsReview: ocr?.needsReview ?? true,
+    reviewReasons: ocr?.reviewReasons ?? [],
+    completeness: {
+      complete,
+      // Rows written before the verdict was kept on the record have none; the
+      // generic "pages missing or unclear" re-ask is the honest default.
+      verdict: ocr?.completeness?.verdict ?? (complete ? 'ok' : 'pages'),
+      problems: ocr?.completeness?.problems ?? [],
+      ...(ocr?.completeness?.missingPages?.length
+        ? { missingPages: ocr.completeness.missingPages }
+        : {}),
+      ...(ocr?.completeness?.looksLike ? { looksLike: ocr.completeness.looksLike } : {}),
+    },
+  };
+}
+
+/**
+ * Files the page that could be read as the document, and settles the slot on it.
+ *
+ * `setAside` is the file that was holding the slot and could not be used. It is
+ * kept (§22) as a further page of the one promoted.
+ */
+async function promoteAndSettle(params: {
+  waId: string;
+  candidateId: ObjectId;
+  docType: string;
+  extractor: Extractor;
+  upload: DocumentUpload;
+  outcome: OcrOutcome;
+  quiet: boolean;
+  setAside?: ObjectId;
+}): Promise<void> {
+  const { waId, candidateId, docType, upload } = params;
+
+  // Whatever was waiting is no longer waiting on anything.
+  for (const other of await sectionUploads(waId, docType)) {
+    if (other.ocr?.heldAt) await updateUpload(waId, docType, other.uploadId, { 'ocr.heldAt': undefined });
+  }
+
+  await promoteUpload(waId, docType, upload.uploadId);
+
+  // The slot pointer moves with it, so `resumeAfterDocument` and everything
+  // else that asks "is this the upload the slot is waiting on?" says yes.
+  await markSlotFromOcr(
+    candidateId,
+    docType,
+    params.outcome.needsReview ? 'needs_review' : 'ocr_done',
+    upload.uploadId,
+  );
+
+  logger.info(
+    {
+      waId,
+      docType,
+      uploadId: upload.uploadId.toHexString(),
+      ...(params.setAside ? { setAside: params.setAside.toHexString() } : {}),
+    },
+    'several files were sent to one slot; the page that could be read is filed as the document',
+  );
+
+  await settleSlotOn({
+    waId,
+    candidateId,
+    docType,
+    extractor: params.extractor,
+    uploadId: upload.uploadId,
+    doc: upload,
+    outcome: params.outcome,
+    quiet: params.quiet,
+  });
+}
+
+/**
+ * Acts on a verdict that was being held, once no other page can change it.
+ *
+ * Every page sent has now been read and none of them was usable, so this is the
+ * re-ask — one message about the whole burst rather than one per photo.
+ */
+async function speakHeldVerdict(params: {
+  waId: string;
+  candidateId: ObjectId;
+  docType: string;
+  held: DocumentUpload;
+}): Promise<void> {
+  const { waId, candidateId, docType, held } = params;
+
+  await updateUpload(waId, docType, held.uploadId, { 'ocr.heldAt': undefined });
+
+  if (!(await uploadStillCurrent(candidateId, docType, held.uploadId))) return;
+
+  await markSlotFromOcr(candidateId, docType, 'incomplete');
+
+  logger.info(
+    { waId, docType, uploadId: held.uploadId.toHexString() },
+    'every file sent to the slot has been read and none was usable; asking again',
+  );
+
+  if (held.ocr?.backfill === true) return;
+  await resumeAfterDocument(candidateId, docType, storedOutcome(held).completeness, held.uploadId);
+}
+
+/**
+ * Settles a slot on one upload's verdict: status, profile, checks, and the
+ * message that moves the conversation on.
+ *
+ * The tail of `applySuccessfulExtraction`, as its own function so that a page
+ * promoted out of a burst is treated exactly as a file that was the only one
+ * sent — same writes, same acknowledgement, same next question.
+ */
+async function settleSlotOn(params: {
+  waId: string;
+  candidateId: ObjectId;
+  docType: string;
+  extractor: Extractor;
+  uploadId: ObjectId;
+  doc: DocumentUpload;
+  outcome: OcrOutcome;
+  quiet: boolean;
+}): Promise<void> {
+  const { waId, candidateId, docType, extractor, uploadId, doc, outcome, quiet } = params;
+
+  // The same test `applySuccessfulExtraction` stored the extraction by.
+  const keepExtraction =
+    outcome.completeness.complete ||
+    (extractor === 'resume' && outcome.completeness.verdict !== 'wrong_document');
+
+  await markSlotFromOcr(
+    candidateId,
+    docType,
+    !outcome.completeness.complete
+      ? docType === 'cv'
+        ? 'needs_review'
+        : 'incomplete'
+      : outcome.needsReview
+        ? 'needs_review'
+        : 'ocr_done',
+  );
+
+  // §5 — what the document yields becomes profile fields, so the questions it
+  // answers are never asked. Marked unverified; a person confirms it (§27).
+  const patch =
+    extractor === 'resume'
+      ? extractFromCv(outcome.fields, waId).patch
+      : profileFromIdentityDocument(docType, outcome.fields);
+
+  // Nothing is written from a file that is not the document it was filed
+  // as, and nothing from one that could not be read. Whatever an Aadhaar
+  // card yields under the resume extractor is not this candidate's CV, and
+  // a profile is harder to correct than a slot.
+  if (keepExtraction && Object.keys(patch).length) {
+    await mergeExtractedProfile(
+      candidateId,
+      patch,
+      extractor === 'resume' ? 'cv' : 'document',
+      outcome.confidence,
+      extractor === 'resume'
+        ? 'cv'
+        : identityKind(docType) === 'passport'
+          ? 'passport'
+          : undefined,
+    );
+  }
+
+  // A conclusive non-Indian value is terminal. The conversation engine sends
+  // the refusal and purges the candidate and source document, so there is no
+  // more extraction or sync work to perform.
+  let latest = await findConversationById(candidateId);
+  if (!latest || nationalityBlocked(latest)) return;
+
+  // A CV can carry a passport behind it. Read as a CV it is one document;
+  // read again as a passport it is two, and §12 stops asking for something
+  // already on file.
+  if (docType === 'cv') {
+    await fileIdentityFoundInCv(
+      waId,
+      candidateId,
+      {
+        storageKey: doc.storageKey,
+        mediaId: doc.mediaId,
+        mimeType: doc.mimeType,
+        byteSize: doc.byteSize,
+        sha256: doc.sha256,
+        wamid: doc.wamid,
+      },
+      outcome.fields,
+      outcome.raw,
+      quiet,
+    );
+  }
+
+  // CV extraction may just have created passport/Aadhaar child uploads. Wait
+  // until that is done before considering a partial CRM sync, so a passport
+  // nationality is never outrun by candidate creation.
+  latest = await findConversationById(candidateId);
+  if (latest) await scheduleCrmSync(latest);
+
+  // Which of the card's four core fields this upload gave up, merged with
+  // what earlier uploads gave. It is what decides whether the back page is
+  // asked for (§15) — see `recordAadhaarCoverage`.
+  await recordAadhaarCoverage(candidateId, docType, outcome.fields);
+
+  await runIdentityComparison(candidateId, docType);
+
+  // The failure path already acknowledged this file and asked the next
+  // question when the first attempt gave up. Acknowledging it again, or
+  // re-asking for a page, days later and out of the blue, would only confuse
+  // the candidate. Eligibility stops inside `mergeExtractedProfile` still
+  // speak: they are the decision this read would have produced on the day.
+  if (quiet) {
+    logger.info(
+      { waId, docType, uploadId: uploadId.toHexString() },
+      'extraction filed quietly; the candidate was not messaged',
+    );
+    return;
+  }
+
+  // Moves the conversation on: the acknowledgement, or the re-ask (§14).
+  await resumeAfterDocument(candidateId, docType, outcome.completeness, uploadId);
+}
+
 /**
  * Everything that happens once an extraction has produced a verdict.
  *
@@ -1543,9 +1918,20 @@ async function applySuccessfulExtraction(params: {
     }
 
     // Two photos sent seconds apart both land in the slot the bot last asked
-    // for, the second superseding the first, and both are read. Only the
-    // verdict on the file the slot actually holds may write anything.
-    if (!(await uploadStillCurrent(candidateId, docType, uploadId))) {
+    // for, the second superseding the first, and both are read. Which of the
+    // verdicts speaks for the slot is `settleBurst`'s decision: normally the
+    // one on the file the slot holds, except where the files are pages of one
+    // document and the page that could be read is not the last one sent.
+    const decision = await settleBurst({
+      waId,
+      candidateId,
+      docType,
+      uploadId,
+      usable: outcome.completeness.complete,
+      failed: false,
+    });
+
+    if (decision.kind === 'drop') {
       logger.info(
         { waId, docType, uploadId: uploadId.toHexString() },
         'extraction finished for an upload that has since been replaced',
@@ -1553,98 +1939,50 @@ async function applySuccessfulExtraction(params: {
       return;
     }
 
-    await markSlotFromOcr(
-      candidateId,
-      docType,
-      !outcome.completeness.complete
-        ? docType === 'cv'
-          ? 'needs_review'
-          : 'incomplete'
-        : outcome.needsReview
-          ? 'needs_review'
-          : 'ocr_done',
-    );
-
-    // §5 — what the document yields becomes profile fields, so the questions it
-    // answers are never asked. Marked unverified; a person confirms it (§27).
-    const patch =
-      extractor === 'resume'
-        ? extractFromCv(outcome.fields, waId).patch
-        : profileFromIdentityDocument(docType, outcome.fields);
-
-    // Nothing is written from a file that is not the document it was filed
-    // as, and nothing from one that could not be read. Whatever an Aadhaar
-    // card yields under the resume extractor is not this candidate's CV, and
-    // a profile is harder to correct than a slot.
-    if (keepExtraction && Object.keys(patch).length) {
-      await mergeExtractedProfile(
-        candidateId,
-        patch,
-        extractor === 'resume' ? 'cv' : 'document',
-        outcome.confidence,
-        extractor === 'resume'
-          ? 'cv'
-          : identityKind(docType) === 'passport'
-            ? 'passport'
-            : undefined,
-      );
-    }
-
-    // A conclusive non-Indian value is terminal. The conversation engine sends
-    // the refusal and purges the candidate and source document, so there is no
-    // more extraction or sync work to perform.
-    let latest = await findConversationById(candidateId);
-    if (!latest || nationalityBlocked(latest)) return;
-
-    // A CV can carry a passport behind it. Read as a CV it is one document;
-    // read again as a passport it is two, and §12 stops asking for something
-    // already on file.
-    if (docType === 'cv') {
-      await fileIdentityFoundInCv(
-        waId,
-        candidateId,
-        {
-          storageKey: doc.storageKey,
-          mediaId: doc.mediaId,
-          mimeType: doc.mimeType,
-          byteSize: doc.byteSize,
-          sha256: doc.sha256,
-          wamid: doc.wamid,
-        },
-        outcome.fields,
-        outcome.raw,
-        quiet,
-      );
-    }
-
-    // CV extraction may just have created passport/Aadhaar child uploads. Wait
-    // until that is done before considering a partial CRM sync, so a passport
-    // nationality is never outrun by candidate creation.
-    latest = await findConversationById(candidateId);
-    if (latest) await scheduleCrmSync(latest);
-
-    // Which of the card's four core fields this upload gave up, merged with
-    // what earlier uploads gave. It is what decides whether the back page is
-    // asked for (§15) — see `recordAadhaarCoverage`.
-    await recordAadhaarCoverage(candidateId, docType, outcome.fields);
-
-    await runIdentityComparison(candidateId, docType);
-
-    // The failure path already acknowledged this file and asked the next
-    // question when the first attempt gave up. Acknowledging it again, or
-    // re-asking for a page, days later and out of the blue, would only confuse
-    // the candidate. Eligibility stops inside `mergeExtractedProfile` still
-    // speak: they are the decision this read would have produced on the day.
-    if (quiet) {
+    if (decision.kind === 'wait') {
+      await updateUpload(waId, docType, uploadId, { 'ocr.heldAt': new Date() });
       logger.info(
-        { waId, docType, uploadId: uploadId.toHexString() },
-        'backfilled extraction filed; the candidate was not messaged',
+        { waId, docType, uploadId: uploadId.toHexString(), verdict: outcome.completeness.verdict },
+        'verdict held: another page sent with this one is still being read',
       );
       return;
     }
 
-    // Moves the conversation on: the acknowledgement, or the re-ask (§14).
-    await resumeAfterDocument(candidateId, docType, outcome.completeness, uploadId);
+    if (decision.kind === 'release') {
+      await speakHeldVerdict({ waId, candidateId, docType, held: decision.upload });
+      return;
+    }
+
+    if (decision.kind === 'promote') {
+      // This landing is the one that goes unused; the page that read is filed
+      // as the document. When that page *is* this landing, its outcome is the
+      // one in hand rather than a copy read back off the record.
+      const own = decision.upload.uploadId.equals(uploadId);
+      await promoteAndSettle({
+        waId,
+        candidateId,
+        docType,
+        extractor,
+        upload: decision.upload,
+        outcome: own ? outcome : storedOutcome(decision.upload),
+        quiet: quiet || decision.quiet,
+        // Somebody is waiting on the file that just landed unless the
+        // conversation already moved on without it.
+        setAside: own ? undefined : uploadId,
+      });
+      return;
+    }
+
+    await settleSlotOn({
+      waId,
+      candidateId,
+      docType,
+      extractor,
+      uploadId,
+      doc,
+      outcome,
+      quiet,
+    });
   });
 
   logger.info(
@@ -1691,13 +2029,49 @@ async function applyFailedExtraction(params: {
   });
 
   await withCandidateLock(waId, async () => {
-    if (!(await uploadStillCurrent(candidateId, docType, uploadId))) {
+    // The same question the success path asks: does this landing speak for the
+    // slot, release a verdict that was waiting on it, or matter to nobody?
+    const decision = await settleBurst({
+      waId,
+      candidateId,
+      docType,
+      uploadId,
+      usable: false,
+      failed: true,
+    });
+
+    if (decision.kind === 'drop' || decision.kind === 'wait') {
       logger.info(
         { waId, docType, uploadId: uploadId.toHexString() },
         'extraction failed for an upload that has since been replaced',
       );
       return;
     }
+
+    if (decision.kind === 'release') {
+      await speakHeldVerdict({ waId, candidateId, docType, held: decision.upload });
+      return;
+    }
+
+    if (decision.kind === 'promote') {
+      // Another page sent with this one did read. That is the document, and a
+      // real read is a better outcome than "extraction failed, check by hand".
+      const extractor = requirementFor(docType)?.ocr;
+      if (extractor && extractor !== 'none') {
+        await promoteAndSettle({
+          waId,
+          candidateId,
+          docType,
+          extractor,
+          upload: decision.upload,
+          outcome: storedOutcome(decision.upload),
+          quiet: quiet || decision.quiet,
+          setAside: uploadId,
+        });
+        return;
+      }
+    }
+
     await markSlotFromOcr(candidateId, docType, 'ocr_failed');
     if (quiet) return;
     await resumeAfterDocument(

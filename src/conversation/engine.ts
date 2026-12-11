@@ -1734,6 +1734,13 @@ interface Ingested {
    * file over `MEDIA_MAX_BYTES` — resending produces the identical refusal.
    */
   tooLarge?: boolean;
+  /**
+   * Set when the slot was already waiting on a file sent moments earlier — the
+   * second photo of a passport, the back of an Aadhaar. "One minute, I am
+   * looking at the pages" has just been said about the first, and saying it
+   * again for every page is the bot talking over itself.
+   */
+  joinedBurst?: boolean;
 }
 
 /**
@@ -1826,6 +1833,13 @@ async function ingestDocument(candidate: CandidateDoc, msg: MessageDoc): Promise
   const slots = withMissingSlots(candidate.documents);
   const previous = slots[docType]!;
 
+  // Another page of something already being read: the slot was filled moments
+  // ago by a file that has not had its verdict yet.
+  const joinedBurst =
+    willOcr &&
+    previous.status === 'ocr_queued' &&
+    now.getTime() - previous.updatedAt.getTime() <= TUNABLES.uploadAckQuietSeconds * 1000;
+
   slots[docType] = {
     ...previous,
     status: willOcr ? 'ocr_queued' : 'received',
@@ -1855,8 +1869,11 @@ async function ingestDocument(candidate: CandidateDoc, msg: MessageDoc): Promise
     });
   }
 
-  logger.info({ waId: candidate.waId, docType, storageKey: stored.storageKey }, 'document ingested');
-  return { docType };
+  logger.info(
+    { waId: candidate.waId, docType, storageKey: stored.storageKey, joinedBurst },
+    'document ingested',
+  );
+  return { docType, joinedBurst };
 }
 
 /**
@@ -2730,6 +2747,16 @@ export async function handleInboundMessage(payload: {
     return;
   }
 
+  // A reaction is a thumbs-up on a message already in the chat. It answers
+  // nothing and asks nothing, and it used to arrive here as an empty message,
+  // be read as an empty answer, and earn "Sorry, I could not use that as an
+  // answer" plus the question again. Nothing is the right reply, and nothing
+  // about the conversation changes: not the session clock, not the open step.
+  if (msg.rawType === 'reaction') {
+    logger.info({ waId: payload.waId, wamid: payload.wamid }, 'reaction ignored: nothing to reply to');
+    return;
+  }
+
   // Re-check queued work: the administrator may have added this number after
   // the webhook accepted it but before a worker began the conversation.
   if (await isBotSuppressedNumber(payload.waId)) {
@@ -2760,12 +2787,31 @@ export async function handleInboundMessage(payload: {
 
   // Read before it is overwritten: the gap since their last message is what
   // decides whether the session they were in is still open.
-  const previousInboundAt = candidate.lastInboundAt;
+  //
+  // And read from the mark when this is a retry of the same message. The two
+  // writes that follow — `lastInboundAt` here, the sending line inside
+  // `getOrCreateCandidate` — are exactly what "have they been away?" and "did
+  // they change number?" are decided from further down. A turn that failed
+  // after them (a send Meta refused, a timeout) is run again by the queue, and
+  // the second run used to find a record saying a message had arrived one
+  // second ago on this very line. It skipped "welcome back, continue or start
+  // again?" and read a returning candidate's "Hi" as an answer to whatever
+  // question had been left open — days earlier, on another number.
+  const retried = candidate.inboundMark?.wamid === payload.wamid;
+  const previousInboundAt = retried
+    ? candidate.inboundMark!.previousInboundAt ?? undefined
+    : candidate.lastInboundAt;
+  const movedLine = retried ? candidate.inboundMark!.lineChanged : lineChanged;
 
   const now = new Date();
   await setState(candidate, {
     lastInboundAt: now,
     windowExpiresAt: new Date(now.getTime() + WINDOW_MS),
+    inboundMark: {
+      wamid: payload.wamid,
+      ...(previousInboundAt ? { previousInboundAt } : {}),
+      lineChanged: movedLine,
+    },
   });
 
   // §24 — only an explicitly requested staff intake may keep automation paused.
@@ -2915,7 +2961,7 @@ export async function handleInboundMessage(payload: {
       return;
     }
     if (ingested.docType) {
-      await acknowledgeDocument(candidate, ingested.docType);
+      await acknowledgeDocument(candidate, ingested.docType, ingested.joinedBurst);
       return;
     }
     await showReturningMenu(candidate);
@@ -2930,7 +2976,7 @@ export async function handleInboundMessage(payload: {
     return;
   }
   if (ingested.docType) {
-    await acknowledgeDocument(candidate, ingested.docType);
+    await acknowledgeDocument(candidate, ingested.docType, ingested.joinedBurst);
     return;
   }
 
@@ -2943,7 +2989,7 @@ export async function handleInboundMessage(payload: {
   // session has not timed out. `getOrCreateCandidate` has already changed the
   // active sending identity, so this prompt leaves from the number they just
   // messaged rather than appearing back in the previous thread.
-  if (lineChanged && RESUMABLE_STAGES.has(candidate.stage)) {
+  if (movedLine && RESUMABLE_STAGES.has(candidate.stage)) {
     const name = candidate.profile?.fullName ?? candidate.profileName ?? '';
     await askResume(candidate, copy.RESUME_PROMPT, copy.RESUME_CHOICES, MENU.resume, {
       name: name ? `, ${name}` : '',
@@ -2977,6 +3023,18 @@ export async function handleInboundMessage(payload: {
   }
 
   const current = candidate.currentStep ?? '';
+
+  // A message with nothing in it the bot can read: a sticker, a contact card, a
+  // location pin, a view-once photo or anything else Meta delivers as
+  // `unsupported`. Files were dealt with above and a tap carries its option id,
+  // so what is left with no text is one of these.
+  //
+  // It is not an answer, and it is not a *wrong* answer either. It used to go
+  // to the interpreter as an empty reply, come back `unclear`, and be counted —
+  // "That does not answer this question. Please read it once more and reply.",
+  // said to somebody whose message we could not open. Every branch below that
+  // would have scored it says what the problem actually is instead.
+  const unreadable = !text.trim() && !msg.replyId && !voiceNoteUnread;
 
   /* ---- waiting for something that is not a flow answer ---- */
 
@@ -3061,7 +3119,10 @@ export async function handleInboundMessage(payload: {
     const step = stepById(current.slice(0, -OTHER_SUFFIX.length));
     if (step) {
       if (!text.trim()) {
-        await tell(candidate, voiceNoteUnread ? copy.VOICE_NOT_UNDERSTOOD : copy.UNCLEAR);
+        await tell(
+          candidate,
+          voiceNoteUnread ? copy.VOICE_NOT_UNDERSTOOD : copy.UNSUPPORTED_MESSAGE,
+        );
         return;
       }
       await appendOtherAnswer(candidate, step, text.trim());
@@ -3078,10 +3139,26 @@ export async function handleInboundMessage(payload: {
     const menu = pseudoStep(current);
     const options = MENU_CHOICES[current] ?? [];
 
+    // Nothing to read, so nothing to interpret: say so and put the menu back.
+    if (unreadable) {
+      const shape = await renderChoices(menu.prompt, options, candidate);
+      const lead = (await renderMessage(copy.UNSUPPORTED_MESSAGE, candidate)).body;
+      await reply(candidate, { ...shape, body: `${lead}\n\n${shape.body}` }, current);
+      return;
+    }
+
     const interpretation = await interpret({ step: menu, choices: options, text, replyId: msg.replyId });
 
     if (interpretation.kind === 'matched') {
       await handleMenuAnswer(candidate, current, interpretation.ids[0]!);
+      return;
+    }
+
+    // "Hi" at a menu is hello, not a choice they got wrong.
+    if (interpretation.kind === 'greeting') {
+      const shape = await renderChoices(menu.prompt, options, candidate);
+      const lead = (await renderMessage(copy.GREETING_CONTINUE, candidate)).body;
+      await reply(candidate, { ...shape, body: `${lead}\n\n${shape.body}` }, current);
       return;
     }
     if (interpretation.kind === 'staff') {
@@ -3187,7 +3264,19 @@ export async function handleInboundMessage(payload: {
     // used to make one late tap send the next question a second time. Typed
     // words still get a useful retry because they may be an attempted answer.
     if (msg.replyId) return;
-    await askNextQuestion(candidate, copy.UNCLEAR);
+    // Not "Sorry, I could not use that as an answer". Nothing was wrong with
+    // what they wrote — the question it arrived at had already been settled (a
+    // document the flow stopped waiting for, most often), so there was nothing
+    // for it to answer. They get the question that *is* open, introduced as
+    // exactly that.
+    await askNextQuestion(
+      candidate,
+      unreadable
+        ? copy.UNSUPPORTED_MESSAGE
+        : voiceNoteUnread
+          ? copy.VOICE_NOT_UNDERSTOOD
+          : copy.CONTINUE_BELOW,
+    );
     return;
   }
 
@@ -3199,6 +3288,22 @@ export async function handleInboundMessage(payload: {
     );
     return;
   }
+
+  // Nothing to read. Not interpreted, not counted: the question goes back with
+  // one line saying what kind of message will work.
+  if (unreadable) {
+    await reply(candidate, await renderRetry(step, candidate, copy.UNSUPPORTED_MESSAGE), step.id);
+    return;
+  }
+
+  // What a step that wants a file says to words that are not a file. Only for
+  // the steps that offer nothing to tap — the CV question has its own buttons
+  // and its own replies — and only where "later" and "I do not have it" really
+  // are accepted, because `DOCUMENT_NEEDS_FILE` offers both by name.
+  const wantsFileOnly =
+    step.input === 'document' &&
+    !(step.choices?.length ?? 0) &&
+    ['later', 'dont_have'].every((id) => (step.hiddenChoices ?? []).some((c) => c.id === id));
 
   const interpretation = await interpret({
     step,
@@ -3222,6 +3327,13 @@ export async function handleInboundMessage(payload: {
   switch (interpretation.kind) {
     case 'staff':
       await ask(candidate, copy.OTHER_PROMPT, copy.OTHER_CHOICES, MENU.other);
+      return;
+
+    case 'greeting':
+      // Hello is not an answer and not a failed one. Nothing is recorded,
+      // `unclearCount` is untouched, and the question comes back under a
+      // greeting rather than under an apology for not understanding them.
+      await reply(candidate, await renderRetry(step, candidate, copy.GREETING_CONTINUE), step.id);
       return;
 
     case 'unavailable':
@@ -3269,7 +3381,15 @@ export async function handleInboundMessage(payload: {
 
       // Nothing safe to say. Not counted as a reply we could not read — we read
       // it fine — so this cannot walk the candidate towards a handoff.
-      await reply(candidate, await renderRetry(step, candidate, copy.UNCLEAR), step.id);
+      await reply(
+        candidate,
+        await renderRetry(
+          step,
+          candidate,
+          wantsFileOnly ? copy.DOCUMENT_NEEDS_FILE : copy.UNCLEAR,
+        ),
+        step.id,
+      );
       return;
     }
 
@@ -3392,12 +3512,16 @@ export async function handleInboundMessage(payload: {
           candidate,
           replied.kind === 'answered'
             ? replied.text
-            : // The same message twice reads as the bot not listening. From the
-              // second miss it says plainly that the answer was not right for
-              // this question, which is more use than apologising again.
-              count >= TUNABLES.maxAsksPerStep
-              ? copy.ANSWER_NOT_RIGHT
-              : copy.UNCLEAR,
+            : // A step waiting for a file has one useful thing to say to words
+              // it could not place, and it is not that they were a bad answer.
+              wantsFileOnly
+              ? copy.DOCUMENT_NEEDS_FILE
+              : // The same message twice reads as the bot not listening. From the
+                // second miss it says plainly that the answer was not right for
+                // this question, which is more use than apologising again.
+                count >= TUNABLES.maxAsksPerStep
+                ? copy.ANSWER_NOT_RIGHT
+                : copy.UNCLEAR,
         ),
         step.id,
       );
@@ -3461,7 +3585,19 @@ export async function handleInboundMessage(payload: {
     await setState(candidate, { unclearCount: count });
 
     logger.warn({ waId: candidate.waId, step: step.id, count }, 'answer left the step unsatisfied');
-    await reply(candidate, await renderRetry(step, candidate, copy.ANSWER_NOT_RIGHT), step.id);
+    // At a document question this is "ok", "sending now", "this is my passport"
+    // — words typed ahead of the photo, which the interpreter hands back as a
+    // value there is nowhere to put. They are told what the step is waiting
+    // for, not that they failed to answer it.
+    await reply(
+      candidate,
+      await renderRetry(
+        step,
+        candidate,
+        wantsFileOnly ? copy.DOCUMENT_NEEDS_FILE : copy.ANSWER_NOT_RIGHT,
+      ),
+      step.id,
+    );
     return;
   }
 
@@ -3568,7 +3704,22 @@ async function unusableUploadLead(
   return (await renderMessage(copy.DOCUMENT_INCOMPLETE, candidate, { detail })).body;
 }
 
-async function acknowledgeDocument(candidate: CandidateDoc, docType: string): Promise<void> {
+async function acknowledgeDocument(
+  candidate: CandidateDoc,
+  docType: string,
+  joinedBurst = false,
+): Promise<void> {
+  // A further page of a document that is already being read. The line below
+  // was sent a moment ago for the first page and covers this one too — a
+  // passport sent as two photos used to get "One minute — looking at the
+  // pages." twice in a row.
+  if (joinedBurst && GATED.has(docType)) {
+    logger.info(
+      { waId: candidate.waId, docType },
+      'further page of a document already being read; not acknowledged a second time',
+    );
+    return;
+  }
   if (docType === 'cv') {
     await tell(candidate, copy.CV_RECEIVED);
     return;

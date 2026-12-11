@@ -16,6 +16,8 @@
  *   malformed.pdf           succeeded with a result nothing can normalise
  *   nonindian.pdf           succeeded with a non-Indian passport nationality
  *   embedded-identities.pdf resume result includes passport and Aadhaar pages
+ *   address-page.jpg        succeeded as a passport page with no number on it —
+ *                           the back page, sent as a photo of its own
  *   queuefull.pdf           rejected at submission with 503
  *
  * `POST /__config {"queueFull": true}` makes every submission a 503, for the
@@ -172,6 +174,7 @@ function behaviourOf(filename: string): string {
   if (/malformed/i.test(filename)) return 'malformed';
   if (/nonindian/i.test(filename)) return 'nonindian';
   if (/embedded-identities/i.test(filename)) return 'embedded-identities';
+  if (/address-page/i.test(filename)) return 'address-page';
   return 'succeed';
 }
 
@@ -261,6 +264,26 @@ function advance(job: Job): void {
     const result = job.result as { personal_info?: Record<string, unknown> };
     result.personal_info ??= {};
     result.personal_info.nationality = 'Nepalese';
+  }
+  if (job.behaviour === 'address-page' && job.mode === 'passport') {
+    // The last page of an Indian passport: parents, address, file number. Read
+    // cleanly and confidently — and carrying no MRZ band and no passport
+    // number, because neither is printed on it.
+    job.result = {
+      request_id: 'req_mock',
+      confidence: 0.92,
+      mrz_source: 'visual',
+      mrz: {},
+      fields: [
+        { label: 'father_name', value: 'RAMESH KUMAR', category: 'passport', page: 1, source: 'printed_page', confidence: 0.93 },
+        { label: 'mother_name', value: 'LAKSHMI', category: 'passport', page: 1, source: 'printed_page', confidence: 0.92 },
+        { label: 'address', value: '14 BHARATHI STREET, TIRUCHIRAPPALLI 620001, TAMIL NADU', category: 'passport', page: 1, source: 'printed_page', confidence: 0.91 },
+        { label: 'file_number', value: 'MD1061234567821', category: 'passport', page: 1, source: 'printed_page', confidence: 0.92 },
+      ],
+      pages: [{ page_number: 1, average_confidence: 0.92 }],
+      warnings: [],
+      processing_time_ms: 900,
+    };
   }
   if (job.behaviour === 'embedded-identities' && job.mode === 'resume') {
     (job.result as Record<string, unknown>).identity_pages =
