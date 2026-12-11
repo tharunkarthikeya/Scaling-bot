@@ -8,6 +8,10 @@
  * Adira's part is touched, for a while; after that the bot stops waiting on
  * the inbox. Nothing of a number the inbox does not read, and nothing of Care
  * India's, ever goes to the CRM this way.
+ *
+ * Meta's webhooks are one half of a chat the bot holds: they never say what
+ * the bot itself sent. The second half of this file is that other half, handed
+ * over by the bot after each send, beside its work and never in its way.
  */
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
@@ -47,8 +51,20 @@ const { connectDb, closeDb } = await import('./db/client.js');
 const { ensureIndexes } = await import('./db/models.js');
 const { queue } = await import('./queue/index.js');
 const { buildServer } = await import('./server.js');
-const { GIVE_UP_AFTER_MS, copyForInbox, refreshInboxLines, relayToInbox, resetInboxRelay } = await import(
-  './crm/inbox-relay.js'
+const {
+  BOT_ECHOES_FIELD,
+  GIVE_UP_AFTER_MS,
+  MAX_SENT_PER_COPY,
+  MAX_SENT_WAITING,
+  copyForInbox,
+  copySentForInbox,
+  flushSentForInbox,
+  refreshInboxLines,
+  relayToInbox,
+  resetInboxRelay,
+} = await import('./crm/inbox-relay.js');
+const { markAsRead, send, sendAgentJobOrderTemplate, sendLocationRequest, sendText } = await import(
+  './whatsapp/client.js'
 );
 
 const AGENT = '919876543210';
@@ -66,6 +82,11 @@ let asked = 0;
 const copies: Array<{ body: any; key: string | null }> = [];
 const careIndiaForwards: any[] = [];
 const unexpected: string[] = [];
+/** While set, the CRM's inbox does not answer a hand-off until this resolves. */
+let inboxBusy: Promise<void> | undefined;
+/** What Meta was asked to do: messages and read receipts. */
+const metaCalls: Array<{ url: string; body: any }> = [];
+let metaRefuses = false;
 
 globalThis.fetch = (async (input: string | URL, init?: RequestInit) => {
   const url = String(input);
@@ -81,6 +102,7 @@ globalThis.fetch = (async (input: string | URL, init?: RequestInit) => {
       body: JSON.parse(Buffer.from(init!.body as Uint8Array).toString('utf8')),
       key: new Headers(init!.headers).get('x-service-key'),
     });
+    if (inboxBusy) await inboxBusy;
     if (inbox === 'error') return new Response('boom', { status: 500 });
     if (inbox === 'older-crm') return Response.json({ detail: 'Not Found' }, { status: 404 });
     if (inbox === 'wrong-key') return Response.json({ detail: 'Invalid service key' }, { status: 401 });
@@ -102,6 +124,18 @@ globalThis.fetch = (async (input: string | URL, init?: RequestInit) => {
   if (url === CARE_RECEIVER) {
     careIndiaForwards.push(JSON.parse(Buffer.from(init!.body as Uint8Array).toString('utf8')));
     return Response.json({ accepted: true });
+  }
+  if (url.startsWith('https://graph.facebook.com/')) {
+    const body = JSON.parse(String(init?.body ?? '{}'));
+    if (metaRefuses) return Response.json({ error: { message: 'refused', code: 131000 } }, { status: 400 });
+    metaCalls.push({ url, body });
+    if (body.status === 'read') return Response.json({ success: true });
+    return Response.json({
+      messaging_product: 'whatsapp',
+      // The WhatsApp id the number resolved to, which is not always what was dialled.
+      contacts: [{ input: body.to, wa_id: String(body.to).replace(/\D/g, '') }],
+      messages: [{ id: `wamid.SENT-${metaCalls.length}` }],
+    });
   }
   unexpected.push(url);
   return new Response('unexpected call in this test', { status: 500 });
@@ -211,7 +245,11 @@ async function check(name: string, run: () => Promise<void>) {
   agentJobs.length = 0;
   asked = 0;
   inbox = 'ok';
+  inboxBusy = undefined;
   inboxLines = { phone_number_ids: [AGENT_LINE], waba_ids: [AGENT_WABA] };
+  metaCalls.length = 0;
+  metaRefuses = false;
+  (config as { SHADOW_MODE: boolean }).SHADOW_MODE = true;
   resetInboxRelay();
   await run();
   passed++;
@@ -424,6 +462,208 @@ await check('a number connected to the inbox a moment ago is picked up when the 
   await refreshInboxLines();
   assert.equal(await deliver([{ id: freshWaba, changes: [messageChange(fresh, 'wamid.AFTER', '919000000015')] }]), 200);
   assert.deepEqual(copies.map((copy) => told(copy.body)), [['wamid.AFTER']]);
+});
+
+console.log('\n\x1b[1mWhat the bot itself says on those numbers\x1b[0m');
+
+/** With real sends. Everything above runs in shadow mode, where the bot sends nothing. */
+async function sending<T>(run: () => Promise<T>): Promise<T> {
+  (config as { SHADOW_MODE: boolean }).SHADOW_MODE = false;
+  try {
+    return await run();
+  } finally {
+    (config as { SHADOW_MODE: boolean }).SHADOW_MODE = true;
+  }
+}
+
+/** What the CRM was told the bot sent, in the order it was told, each with the number it left from. */
+const echoed = (from: Array<{ body: any }> = copies): any[] =>
+  from.flatMap((copy) =>
+    copy.body.entry.flatMap((entry: any) =>
+      entry.changes
+        .filter((change: any) => change.field === BOT_ECHOES_FIELD)
+        .flatMap((change: any) =>
+          change.value.message_echoes.map((message: any) => ({ line: change.value.metadata.phone_number_id, ...message })),
+        ),
+    ),
+  );
+
+/** A message as `copySentForInbox` is given it: what Meta was asked, and what it answered. */
+const said = (body: string, to = AGENT) => ({ messaging_product: 'whatsapp', to, type: 'text', text: { body } });
+const accepted = (wamid: string) => ({ messages: [{ id: wamid }] });
+
+await check('what the bot says on a number the inbox reads is handed to the CRM as Meta was asked to send it', async () => {
+  const before = Math.floor(Date.now() / 1000);
+  const template = { name: config.WHATSAPP_AGENT_JOB_ORDER_TEMPLATE, line: config.WHATSAPP_AGENT_PHONE_NUMBER_ID };
+  Object.assign(config, { WHATSAPP_AGENT_JOB_ORDER_TEMPLATE: 'agent_job_order', WHATSAPP_AGENT_PHONE_NUMBER_ID: AGENT_LINE });
+  try {
+    await sending(async () => {
+      // Dialled with its spaces: the inbox files it under the id Meta resolved it to.
+      await sendText('+91 98765 43210', 'Thanks. Which country are you applying for?', AGENT_LINE);
+      await send(AGENT, { kind: 'buttons', body: 'Do you have a passport?', buttons: [{ id: 'yes', title: 'Yes' }, { id: 'no', title: 'No' }] }, AGENT_LINE);
+      await send(AGENT, { kind: 'list', body: 'Which country?', buttonText: 'Choose', rows: [{ id: 'ae', title: 'UAE' }, { id: 'sa', title: 'Saudi Arabia', description: 'Riyadh' }] }, AGENT_LINE);
+      await sendLocationRequest(AGENT, 'Share your location to check in.', AGENT_LINE);
+      await sendAgentJobOrderTemplate(AGENT, ['Ramesh', 'UAE', 'Electrician'], 'https://files.example.com/poster.png');
+      // Neither of these is the inbox's to hear of.
+      await markAsRead('wamid.SOMETHING-READ', AGENT_LINE);
+      await sendText(CANDIDATE, 'On a line the inbox does not read', MAIN_LINE);
+    });
+  } finally {
+    Object.assign(config, { WHATSAPP_AGENT_JOB_ORDER_TEMPLATE: template.name, WHATSAPP_AGENT_PHONE_NUMBER_ID: template.line });
+  }
+  assert.equal(await flushSentForInbox(), true);
+
+  const asked = metaCalls.filter((call) => call.body.type && call.url.endsWith(`/${AGENT_LINE}/messages`)).map((call) => call.body);
+  const told = echoed();
+  assert.deepEqual(told.map((m) => m.type), ['text', 'interactive', 'interactive', 'interactive', 'template']);
+  assert.deepEqual(told.map((m) => m[m.type]), asked.map((body) => body[body.type]), 'the copy is not what Meta was asked to send');
+  assert.deepEqual(told.map((m) => m.id), ['wamid.SENT-1', 'wamid.SENT-2', 'wamid.SENT-3', 'wamid.SENT-4', 'wamid.SENT-5']);
+  assert.ok(told.every((m) => m.line === AGENT_LINE && m.to === AGENT), 'filed under another number or another person');
+  assert.ok(told.every((m) => Number(m.timestamp) >= before && Number(m.timestamp) <= before + 60), 'not timed by when it was sent');
+  assert.equal(told[4].template.components[0].parameters[0].image.link, 'https://files.example.com/poster.png');
+  assert.ok(copies.every((copy) => copy.key === 'the-key-the-bot-and-the-crm-share'), 'a copy went without the service key');
+  assert.ok(copies.every((copy) => copy.body.object === 'whatsapp_business_account'));
+  assert.ok(!JSON.stringify(copies).includes(MAIN_LINE), 'another line’s messages left the bot');
+  assert.ok(!JSON.stringify(copies).includes('wamid.SOMETHING-READ'), 'a read receipt was passed off as a message');
+});
+
+await check('in shadow mode, and when Meta refuses a message, there is nothing to hand over', async () => {
+  assert.deepEqual(await sendText(AGENT, 'Never sent', AGENT_LINE), [{ shadowed: true }]);
+  assert.equal(metaCalls.length, 0);
+
+  metaRefuses = true;
+  await assert.rejects(sending(() => sendText(AGENT, 'Refused', AGENT_LINE)));
+  assert.equal(await flushSentForInbox(), true);
+  assert.equal(copies.length, 0);
+});
+
+await check('a broadcast goes over a few messages at a time, each of them once and in the order sent', async () => {
+  const count = 2 * MAX_SENT_PER_COPY + 10;
+  for (let n = 0; n < count; n++) copySentForInbox(AGENT_LINE, said(`Job order ${n}`, `9198000${String(n).padStart(5, '0')}`), accepted(`wamid.JOB-${n}`));
+  assert.equal(await flushSentForInbox(), true);
+  assert.deepEqual(copies.map((copy) => echoed([copy]).length), [MAX_SENT_PER_COPY, MAX_SENT_PER_COPY, 10]);
+  assert.deepEqual(echoed().map((m) => m.id), Array.from({ length: count }, (_, n) => `wamid.JOB-${n}`));
+});
+
+await check('a message sent while a hand-off is under way is not left waiting for the next one', async () => {
+  let done!: () => void;
+  inboxBusy = new Promise<void>((resolve) => (done = resolve));
+  copySentForInbox(AGENT_LINE, said('first'), accepted('wamid.FIRST'));
+  await settle();
+  assert.deepEqual(echoed().map((m) => m.id), ['wamid.FIRST']);
+  copySentForInbox(AGENT_LINE, said('second'), accepted('wamid.SECOND'));
+  inboxBusy = undefined;
+  done();
+  // Nothing asks for it: no further send, and no explicit hand-off.
+  await settle();
+  assert.deepEqual(echoed().map((m) => m.id), ['wamid.FIRST', 'wamid.SECOND']);
+});
+
+await check('a CRM that is away costs the bot nothing: the message is sent, and handed over when the CRM is back', async () => {
+  inbox = 'down';
+  const started = Date.now();
+  const [result] = await sending(() => sendText(AGENT, 'Sent while the CRM was away', AGENT_LINE));
+  assert.equal(result!.wamid, 'wamid.SENT-1', 'the send itself failed because of the inbox');
+  assert.ok(Date.now() - started < 1_000, 'the send waited on the inbox');
+
+  assert.equal(await flushSentForInbox(), false);
+  inbox = 'error';
+  assert.equal(await flushSentForInbox(), false);
+  copies.length = 0;
+  inbox = 'ok';
+  assert.equal(await flushSentForInbox(), true);
+  assert.deepEqual(echoed().map((m) => m.id), ['wamid.SENT-1']);
+  // Handed over, it is done with.
+  assert.equal(await flushSentForInbox(), true);
+  assert.equal(copies.length, 1);
+});
+
+await check('what the CRM never took is let go after a while, and what was sent since still goes', async () => {
+  const start = Date.now();
+  inbox = 'error';
+  copySentForInbox(AGENT_LINE, said('old'), accepted('wamid.OLD'), start);
+  assert.equal(await flushSentForInbox(start), false);
+  copySentForInbox(AGENT_LINE, said('new'), accepted('wamid.NEW'), start + GIVE_UP_AFTER_MS - 1_000);
+
+  copies.length = 0;
+  assert.equal(await flushSentForInbox(start + GIVE_UP_AFTER_MS - 1), false);
+  assert.deepEqual(echoed().map((m) => m.id), ['wamid.OLD', 'wamid.NEW'], 'given up on before its time');
+  assert.equal(await flushSentForInbox(start + GIVE_UP_AFTER_MS), false);
+
+  copies.length = 0;
+  inbox = 'ok';
+  assert.equal(await flushSentForInbox(start + GIVE_UP_AFTER_MS + 1), true);
+  assert.deepEqual(echoed().map((m) => m.id), ['wamid.NEW']);
+});
+
+await check('while the CRM takes nothing, what waits for it is bounded', async () => {
+  inbox = 'down';
+  for (let n = 0; n < MAX_SENT_WAITING + 5; n++) copySentForInbox(AGENT_LINE, said(`message ${n}`), accepted(`wamid.MANY-${n}`));
+  assert.equal(await flushSentForInbox(), false);
+  inbox = 'ok';
+  assert.equal(await flushSentForInbox(), true);
+  const ids = echoed().map((m) => m.id);
+  assert.equal(ids.length, MAX_SENT_WAITING);
+  assert.equal(ids[0], 'wamid.MANY-5', 'the newest were let go rather than the oldest');
+  assert.equal(ids.at(-1), `wamid.MANY-${MAX_SENT_WAITING + 4}`);
+});
+
+await check('an answer that asking again will not change is not asked for twice', async () => {
+  for (const answer of ['older-crm', 'wrong-key'] as const) {
+    copies.length = 0;
+    inbox = answer;
+    copySentForInbox(AGENT_LINE, said('refused'), accepted(`wamid.REFUSED-${answer}`));
+    assert.equal(await flushSentForInbox(), true);
+    assert.equal(await flushSentForInbox(), true);
+    assert.equal(copies.length, 1, `handed over again after the CRM answered ${answer}`);
+  }
+});
+
+await check('a bot that came up while the CRM was away keeps what it sent until the CRM says what its inbox reads', async () => {
+  inboxLines = 'down';
+  copySentForInbox(AGENT_LINE, said('early'), accepted('wamid.EARLY'));
+  assert.equal(await flushSentForInbox(), false);
+  assert.equal(copies.length, 0);
+
+  inboxLines = { phone_number_ids: [AGENT_LINE], waba_ids: [AGENT_WABA] };
+  await refreshInboxLines();
+  assert.equal(await flushSentForInbox(), true);
+  assert.deepEqual(echoed().map((m) => m.id), ['wamid.EARLY']);
+});
+
+await check('a CRM from before the inbox is asked once and handed nothing', async () => {
+  inboxLines = 'older-crm';
+  copySentForInbox(AGENT_LINE, said('nobody to tell'), accepted('wamid.NO-INBOX-SENT'));
+  copySentForInbox(AGENT_LINE, said('nobody to tell'), accepted('wamid.NO-INBOX-SENT-2'));
+  assert.equal(await flushSentForInbox(), true);
+  assert.equal(asked, 1);
+  assert.equal(copies.length, 0);
+});
+
+await check('what is sent from a Care India number is never handed to the Adira CRM, even if it lists the number', async () => {
+  inboxLines = { phone_number_ids: [AGENT_LINE, CARE_PHONE], waba_ids: [AGENT_WABA, CARE_WABA] };
+  copySentForInbox(CARE_PHONE, said('Care India’s'), accepted('wamid.CARE-SENT'));
+  copySentForInbox(AGENT_LINE, said('Adira’s'), accepted('wamid.ADIRA-SENT'));
+  copySentForInbox(MAIN_LINE, said('Not the inbox’s'), accepted('wamid.MAIN-SENT'));
+  assert.equal(await flushSentForInbox(), true);
+  assert.deepEqual(echoed().map((m) => m.id), ['wamid.ADIRA-SENT']);
+  assert.ok(!JSON.stringify(copies).includes(CARE_PHONE), 'Care India traffic reached the Adira CRM');
+});
+
+await check('only a message Meta accepted is noted, and noting one never throws', async () => {
+  // No id from Meta, a read receipt, nobody it went to, and things that are not requests at all.
+  copySentForInbox(AGENT_LINE, said('no id'), {});
+  copySentForInbox(AGENT_LINE, { messaging_product: 'whatsapp', status: 'read', message_id: 'wamid.X' }, { success: true });
+  copySentForInbox(AGENT_LINE, { messaging_product: 'whatsapp', type: 'text', text: { body: 'to nobody' } }, accepted('wamid.NOBODY'));
+  copySentForInbox(AGENT_LINE, null, null);
+  copySentForInbox(AGENT_LINE, 'not a request', 7);
+  assert.equal(await flushSentForInbox(), true);
+  assert.equal(copies.length, 0);
+
+  // A reply to a message keeps what it replied to.
+  copySentForInbox(AGENT_LINE, { ...said('quoted'), context: { message_id: 'wamid.QUOTED' } }, accepted('wamid.REPLY'));
+  assert.equal(await flushSentForInbox(), true);
+  assert.deepEqual(echoed()[0].context, { message_id: 'wamid.QUOTED' });
 });
 
 assert.deepEqual(unexpected, [], 'the bot called something this test did not expect');

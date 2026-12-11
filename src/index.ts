@@ -16,7 +16,7 @@ import { ensureAtsCollections } from './ats/client.js';
 import { refreshSourcingContactNumbers } from './ats/sourcingGuard.js';
 import { crmConfigured } from './crm/client.js';
 import { refreshBotSuppressionNumbers } from './crm/suppression.js';
-import { refreshInboxLines, startInboxRelay } from './crm/inbox-relay.js';
+import { handOverSentBeforeExit, refreshInboxLines, startInboxRelay } from './crm/inbox-relay.js';
 import { TAXONOMY_REFRESH_MS, refreshTaxonomy } from './crm/taxonomy.js';
 import { buildServer } from './server.js';
 import { describePlan, planFor } from './roles.js';
@@ -360,6 +360,10 @@ async function main(): Promise<void> {
       await lease.release();
       await closeDb();
       await closeRedis();
+      // Last, and bounded. What the final jobs sent may still be on its way to
+      // the CRM's inbox (`crm/inbox-relay.ts`): it needs none of the above, and
+      // nothing above should wait on a CRM that is slow to take it.
+      await handOverSentBeforeExit();
     } catch (err) {
       logger.error({ err }, 'error during shutdown');
     }

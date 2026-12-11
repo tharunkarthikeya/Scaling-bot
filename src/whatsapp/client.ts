@@ -4,6 +4,7 @@ import { accessTokenFor, sendingNumberFor } from '../conversation/lines.js';
 import { isOwnSourcingNumber } from '../ats/sourcingGuard.js';
 import { isAttendanceStaffNumber } from '../crm/attendance-staff.js';
 import { isStaffWhatsAppNumber } from '../db/models.js';
+import { copySentForInbox } from '../crm/inbox-relay.js';
 import { createBudget } from './rateLimiter.js';
 
 /**
@@ -146,6 +147,11 @@ async function graphPost(path: string, body: unknown, from?: FromNumber, allow?:
       err.error_subcode,
     );
   }
+
+  // Meta reports what became of a message and never what it said, so the CRM's
+  // inbox is told here, where every send passes (`crm/inbox-relay.ts`). Only
+  // noted: handing it over happens later and elsewhere, and cannot fail this.
+  copySentForInbox(path.split('/')[0] ?? '', body, json);
 
   return json;
 }

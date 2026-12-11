@@ -46,6 +46,11 @@ globalThis.fetch = (async (url: string | URL, init?: RequestInit) => {
   if (String(url) === 'https://crm.example.com/bot-suppression-directory') {
     return Response.json({ numbers: suppressed });
   }
+  // After a send the bot asks which numbers the CRM's inbox reads. None here:
+  // what it hands the inbox has its own test (`inbox-relay-test.ts`).
+  if (String(url) === 'https://crm.example.com/whatsapp/inbox-lines') {
+    return Response.json({ phone_number_ids: [], waba_ids: [] });
+  }
   sent.push({ url: String(url), body: JSON.parse(String(init?.body ?? '{}')) });
   return Response.json({ messages: [{ id: `wamid.OUT${sent.length}` }] });
 }) as typeof fetch;

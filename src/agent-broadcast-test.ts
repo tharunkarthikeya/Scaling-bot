@@ -20,6 +20,11 @@ let reply: () => Response = () =>
   new Response(JSON.stringify({ messages: [{ id: 'wamid.TEST' }] }), { status: 200 });
 
 globalThis.fetch = (async (url: string | URL, init?: RequestInit) => {
+  // After a send the bot asks which numbers the CRM's inbox reads. None here:
+  // what it hands the inbox has its own test (`inbox-relay-test.ts`).
+  if (String(url) === 'https://crm.example.com/whatsapp/inbox-lines') {
+    return Response.json({ phone_number_ids: [], waba_ids: [] });
+  }
   calls.push({ url: String(url), body: JSON.parse(String(init?.body ?? '{}')) });
   return reply();
 }) as typeof fetch;
