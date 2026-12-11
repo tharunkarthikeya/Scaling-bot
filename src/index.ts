@@ -17,6 +17,7 @@ import { ensureAtsCollections } from './ats/client.js';
 import { refreshSourcingContactNumbers } from './ats/sourcingGuard.js';
 import { crmConfigured } from './crm/client.js';
 import { refreshBotSuppressionNumbers } from './crm/suppression.js';
+import { refreshInboxLines, startInboxRelay } from './crm/inbox-relay.js';
 import { TAXONOMY_REFRESH_MS, refreshTaxonomy } from './crm/taxonomy.js';
 import { buildServer } from './server.js';
 import { describePlan, planFor } from './roles.js';
@@ -186,6 +187,20 @@ async function main(): Promise<void> {
       // trigger automation for a number an administrator has explicitly blocked.
       const suppressedNumbers = await refreshBotSuppressionNumbers();
       logger.info({ suppressedNumbers }, 'CRM bot suppression directory loaded');
+
+      // Which numbers the CRM's shared inbox wants its copy of
+      // (`crm/inbox-relay.ts`). Not fail-closed: the inbox missing a few
+      // messages is no reason for the bot not to start, and the list is asked
+      // for again on the next delivery.
+      try {
+        const inbox = await refreshInboxLines();
+        logger.info(
+          { inbox: inbox.supported, lines: inbox.phones.size },
+          'CRM inbox lines loaded; their webhooks are copied to the CRM',
+        );
+      } catch (err) {
+        logger.warn({ err }, 'could not load the CRM inbox lines; asking again on the next delivery');
+      }
     }
   }
   // Only the ones that are not there yet — see `ats/client.ts`. Never throws:
@@ -241,6 +256,11 @@ async function main(): Promise<void> {
     }, STAFF_DIRECTORY_REFRESH_MS);
     staffDirectorySweep.unref();
   }
+
+  // Asked for on a timer as well as per delivery: the CRM takes the asking as
+  // the sign that this bot is there to pass its inbox's numbers on, and shows
+  // staff "no messages arriving" when it stops. Per process, like the list.
+  const stopInboxRelay = plan.webhook && crmConfigured() ? startInboxRelay() : undefined;
 
   if (plan.sweeps) {
     // §21 — one reminder per candidate who goes quiet mid-registration. The
@@ -323,6 +343,7 @@ async function main(): Promise<void> {
     logger.info({ signal, instance: instanceId }, 'shutting down');
     for (const stop of stopSweeps) stop();
     if (staffDirectorySweep) clearInterval(staffDirectorySweep);
+    stopInboxRelay?.();
     if (taxonomySweep) clearInterval(taxonomySweep);
     stopEventLoopMonitor();
 

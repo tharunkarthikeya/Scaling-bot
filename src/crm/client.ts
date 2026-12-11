@@ -342,6 +342,76 @@ export async function fetchBotSuppressionNumbers(): Promise<string[]> {
   return body.numbers.filter((value): value is string => typeof value === 'string');
 }
 
+/** The numbers the CRM's shared WhatsApp inbox reads, by their Meta ids. */
+export interface CrmInboxLines {
+  /** False when the CRM has no inbox to hand anything to (it is older than the inbox). */
+  supported: boolean;
+  phoneNumberIds: string[];
+  wabaIds: string[];
+}
+
+const metaIds = (values: unknown[]): string[] =>
+  values.filter((value): value is string => typeof value === 'string' && /^\d{1,30}$/.test(value));
+
+/**
+ * Which numbers the CRM's inbox wants its copy of (`crm/inbox-relay.ts`).
+ *
+ * Asking is also how the CRM knows this bot is there to pass them on: a bot
+ * that has not asked for five minutes is shown to staff as "no messages
+ * arriving". So this is called on a timer as well as when a delivery needs it.
+ *
+ * A CRM from before the inbox answers 404. That is "no inbox", not a failure.
+ */
+export async function fetchInboxLines(timeoutMs: number = config.CRM_TIMEOUT_MS): Promise<CrmInboxLines> {
+  const none: CrmInboxLines = { supported: false, phoneNumberIds: [], wabaIds: [] };
+  if (!crmConfigured()) return none;
+
+  const res = await fetch(url('/whatsapp/inbox-lines'), {
+    headers: headers(),
+    // The service key rides on this request; it goes to the configured CRM only.
+    redirect: 'error',
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (res.status === 404) {
+    await res.arrayBuffer().catch(() => undefined);
+    return none;
+  }
+  if (!res.ok) {
+    await res.arrayBuffer().catch(() => undefined);
+    throw new Error(`CRM inbox lines returned ${res.status}`);
+  }
+  const body = (await res.json()) as { phone_number_ids?: unknown; waba_ids?: unknown };
+  if (!Array.isArray(body.phone_number_ids) || !Array.isArray(body.waba_ids)) {
+    throw new Error('CRM inbox lines returned an invalid response');
+  }
+  return {
+    supported: true,
+    phoneNumberIds: metaIds(body.phone_number_ids),
+    wabaIds: metaIds(body.waba_ids),
+  };
+}
+
+/**
+ * Hands the CRM's inbox its copy of a webhook delivery. Resolves to the HTTP
+ * status; rejects when the CRM could not be reached at all.
+ *
+ * The caller decides what a status means (`crm/inbox-relay.ts`): this carries
+ * staff's and their contacts' messages, so nothing about the body is logged or
+ * read back here.
+ */
+export async function postInboxEvents(body: Buffer, timeoutMs: number): Promise<number> {
+  const res = await fetch(url('/whatsapp/inbox-events'), {
+    method: 'POST',
+    headers: { ...headers(), 'Content-Type': 'application/json' },
+    body,
+    // A redirect would resend the messages somewhere this configuration never named.
+    redirect: 'error',
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  await res.arrayBuffer().catch(() => undefined);
+  return res.status;
+}
+
 export interface CrmAttendanceEvent {
   message_id: string;
   sender_phone: string;

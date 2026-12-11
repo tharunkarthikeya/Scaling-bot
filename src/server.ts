@@ -35,6 +35,7 @@ import { isAgentHandoffLine } from './agents/handoff.js';
 import { isRedirectLine } from './whatsapp/redirect.js';
 import { isSourcingWhatsAppNumber } from './ats/sourcingGuard.js';
 import { isBotSuppressedNumber } from './crm/suppression.js';
+import { relayToInbox } from './crm/inbox-relay.js';
 import { isAttendanceStaffNumber } from './crm/attendance-staff.js';
 import { purgeCrmCandidateData } from './privacy/purge.js';
 import {
@@ -257,6 +258,15 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
     const { adira, careIndia } = splitByBusiness(req.body);
     if (careIndia && !(await handOffCareIndia(careIndia))) {
       return res.code(503).send({ error: 'forward failed' });
+    }
+
+    // The CRM's shared inbox reads some of Adira's own numbers, the agent line
+    // Rafi answers for one. Those changes stay in Adira's flow below; the inbox
+    // is handed a copy first (`crm/inbox-relay.ts`). A copy that could not be
+    // handed over is a 503 here, before anything of Adira's is touched, so
+    // Meta's retry repeats nothing. Never Care India's part: that was cut above.
+    if (!(await relayToInbox(adira))) {
+      return res.code(503).send({ error: 'inbox relay failed' });
     }
 
     const { messages: inbound, statuses } = parseWebhook(adira);

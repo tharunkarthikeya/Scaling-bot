@@ -102,6 +102,11 @@ globalThis.fetch = (async (input: string | URL, init?: RequestInit) => {
       { status: 201 },
     );
   }
+  // The CRM's inbox reads no number here, so nothing is copied to it. That
+  // path has its own test (`inbox-relay-test.ts`).
+  if (String(input) === 'https://crm.example.com/whatsapp/inbox-lines') {
+    return Response.json({ phone_number_ids: [], waba_ids: [] });
+  }
   otherCalls.push(String(input));
   return realFetch(input, init);
 }) as typeof fetch;

@@ -69,6 +69,8 @@ globalThis.fetch = (async (input: string | URL, init?: RequestInit) => {
     return Response.json({ should_reply: true, action: 'continue', reason: 'external_number' });
   }
   if (url === 'https://crm.example.com/bot-suppression-directory') return Response.json({ numbers: suppressed });
+  // The CRM's inbox reads no number here; copying to it has its own test (`inbox-relay-test.ts`).
+  if (url === 'https://crm.example.com/whatsapp/inbox-lines') return Response.json({ phone_number_ids: [], waba_ids: [] });
   if (url.startsWith('https://crm.example.com/')) return Response.json({});
   const body = JSON.parse(String(init?.body ?? '{}'));
   if (refuseNext) {
