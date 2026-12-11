@@ -79,9 +79,10 @@ export interface JobPayloads {
     staffPhone?: string;
   };
   /**
-   * A message from a Sourcing Hub agent on the hand-off line, which may earn
-   * them the one "contact the staff" message they will ever get
-   * (`agents/handoff.ts`).
+   * Retired on 2026-12-11: a message from a Sourcing Hub agent on +91 63817
+   * 27653, which used to earn them one "contact the staff" reply. Agents get
+   * no bot replies on any line now; nothing queues this, and the handler in
+   * `index.ts` only drops jobs queued before that change.
    */
   agent_handoff: {
     waId: string;

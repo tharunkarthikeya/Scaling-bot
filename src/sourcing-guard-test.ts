@@ -12,7 +12,9 @@ process.env.REDIS_URL = '';
 const { connectDb, closeDb } = await import('./db/client.js');
 const { atsCollection, ATS_COLLECTIONS } = await import('./ats/client.js');
 const {
+  isOwnSourcingNumber,
   isSourcingWhatsAppNumber,
+  ownSourcingNumbersFrom,
   refreshSourcingContactNumbers,
   sourcingNumbersFrom,
 } = await import('./ats/sourcingGuard.js');
@@ -21,7 +23,11 @@ await connectDb();
 const sourcing = atsCollection(ATS_COLLECTIONS.sourcingClients);
 
 await sourcing.insertMany([
-  { type: 'agent', phone: '+91 98765 43210' },
+  {
+    type: 'agent',
+    phone: '+91 98765 43210',
+    handlingStaff: { id: 'staff-1', name: 'Zara', phone: '+91 90000 11111' },
+  },
   {
     type: 'client',
     mobileNumbers: ['98765 43211', '+971 50 123 4567'],
@@ -62,6 +68,29 @@ for (const waId of [
   assert.equal(await isSourcingWhatsAppNumber(waId), true, waId);
 }
 assert.equal(await isSourcingWhatsAppNumber('919000000099'), false);
+
+// The numbers a Sourcing Hub row holds for itself and its contacts, which the
+// bot sends nothing but the job order template. Not the staff filed on it.
+const own = ownSourcingNumbersFrom({
+  type: 'agent',
+  phone: '+91 98765 43210',
+  whatsapp: { primary: '+91 98765 43214' },
+  contacts: [{ name: 'Imran', phone: '+971 50 123 4567' }, { number: '90000 00002' }],
+  handlingStaff: { id: 'staff-1', name: 'Zara', phone: '+91 90000 11111' },
+  createdBy: { name: 'Admin', mobile: '+91 90000 33333' },
+});
+for (const number of ['919876543210', '919876543214', '971501234567', '919000000002']) {
+  assert.ok(own.includes(number), `${number} is the row's own`);
+}
+assert.ok(!own.includes('919000011111'), "the agent's handling staff is not the agent");
+assert.ok(!own.includes('919000033333'), 'whoever created the row is not the agent');
+
+for (const waId of ['919876543210', '919876543211', '971501234567', '919876543212', '919876543214']) {
+  assert.equal(await isOwnSourcingNumber(waId), true, waId);
+}
+assert.equal(await isSourcingWhatsAppNumber('919000011111'), true, 'the wide guard still reads every field');
+assert.equal(await isOwnSourcingNumber('919000011111'), false, 'the handling staff can still be messaged');
+assert.equal(await isOwnSourcingNumber('919000000099'), false);
 
 await closeDb();
 await mongo.stop();

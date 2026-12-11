@@ -1,6 +1,9 @@
 import { config, graphBaseUrl } from '../config.js';
 import { logger } from '../logger.js';
 import { accessTokenFor, sendingNumberFor } from '../conversation/lines.js';
+import { isOwnSourcingNumber } from '../ats/sourcingGuard.js';
+import { isAttendanceStaffNumber } from '../crm/attendance-staff.js';
+import { isStaffWhatsAppNumber } from '../db/models.js';
 import { createBudget } from './rateLimiter.js';
 
 /**
@@ -55,6 +58,58 @@ export class WhatsAppApiError extends Error {
 }
 
 /**
+ * A message the bot refused to send, before it reached Meta, because it was
+ * addressed to a Sourcing Hub agent, client or association and was not the job
+ * order template. Never retried into a send: the same check refuses it again.
+ */
+export class SourcingRecipientRefusedError extends WhatsAppApiError {
+  constructor(readonly to: string) {
+    super('refused: a Sourcing Hub contact is sent nothing but the job order template', 403);
+    this.name = 'SourcingRecipientRefusedError';
+  }
+}
+
+/** What a send may be, besides an ordinary message. Only one: the job order template. */
+type Allowance = 'agent_job_order';
+
+/**
+ * The bot never messages a Sourcing Hub agent (user rules, 2026-11-14 and
+ * 2026-12-11: "the bots should never message the agents unwantedly"), and
+ * never a client or association either (2026-11-02). The one thing such a
+ * number may be sent is the new job order template, and that is the only send
+ * that passes `agent_job_order` (`sendAgentJobOrderTemplate`).
+ *
+ * The webhook and the candidate workflow already keep these people out. This
+ * is the last word, on the one function every message passes through, so a
+ * path added later, a scheduled send from an old record, or a worker that
+ * forgot to check cannot reach them either.
+ *
+ * A number that is also an employee's is theirs as staff, the order the CRM's
+ * reply policy uses, so an employee whose phone was typed onto a Sourcing Hub
+ * row still gets their attendance replies and notices. The handling staff
+ * filed on an agent's row is not the agent's number to begin with
+ * (`ownSourcingNumbersFrom`).
+ *
+ * A read receipt names nobody and is not checked. A directory that cannot be
+ * read throws, and nothing is sent: not knowing is not permission.
+ */
+async function refuseSourcingRecipient(body: unknown, allow?: Allowance): Promise<void> {
+  const message = body as { to?: unknown; type?: unknown } | null;
+  if (message?.to === undefined || message?.to === null) return;
+  if (allow === 'agent_job_order' && message.type === 'template') return;
+
+  const to = String(message.to);
+  if (!(await isOwnSourcingNumber(to))) return;
+  if ((await isStaffWhatsAppNumber(to)) || (await isAttendanceStaffNumber(to))) return;
+
+  logger.warn(
+    { to, type: message.type },
+    'refused a message to a Sourcing Hub contact: they are sent nothing but the job order template',
+  );
+  throw new SourcingRecipientRefusedError(to);
+}
+
+/**
  * Posts to the Graph API. Deliberately does **not** rate limit.
  *
  * Which budget a call spends from is a property of what the call is for, not of
@@ -68,7 +123,9 @@ export class WhatsAppApiError extends Error {
  * the same token either way; where they do not, calling the second number with
  * the first's token is a 401 nobody would attribute to configuration.
  */
-async function graphPost(path: string, body: unknown, from?: FromNumber): Promise<any> {
+async function graphPost(path: string, body: unknown, from?: FromNumber, allow?: Allowance): Promise<any> {
+  await refuseSourcingRecipient(body, allow);
+
   const res = await fetch(`${graphBaseUrl}/${path}`, {
     method: 'POST',
     headers: {
@@ -565,6 +622,8 @@ export async function sendAgentJobOrderTemplate(
       },
     },
     line,
+    // The one send a Sourcing Hub agent may get.
+    'agent_job_order',
   );
 
   return { wamid: json?.messages?.[0]?.id, shadowed: false };

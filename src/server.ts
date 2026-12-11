@@ -31,7 +31,6 @@ import { notifyAdminsOfSlaBreach, notifyStaffOfAssignment } from './staff/notify
 import { notifyAgentOfJobOrder } from './agents/notify.js';
 import { recordAgentDeliveryFailure } from './agents/resend.js';
 import { isAgentResumeMessage } from './agents/resumes.js';
-import { isAgentHandoffLine } from './agents/handoff.js';
 import { isRedirectLine } from './whatsapp/redirect.js';
 import { isSourcingWhatsAppNumber } from './ats/sourcingGuard.js';
 import { isBotSuppressedNumber } from './crm/suppression.js';
@@ -351,55 +350,36 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
           const agent =
             policy.reason === 'sourcing_contact_number' && policy.sourcing_type === 'agent';
 
-          // The bot never replies to an agent (user rule, 2026-11-14), with one
-          // exception. Besides the new job order broadcast
-          // (`/api/agent-job-order`), which is not a reply, an agent can get
-          // exactly one message: "contact the staff", with that staff member's
-          // name and number, ONCE per agent number, ever, and only for writing
-          // to the hand-off line (+91 63817 27653, `agents/handoff.ts`). On
-          // every other line their texts are left for Rafi, unanswered.
+          // The bot NEVER replies to an agent, on any line (user rule,
+          // 2026-11-14; on 2026-12-11 the user took away the one "contact the
+          // staff" reply that was left, on +91 63817 27653). The only thing an
+          // agent is ever sent is the new job order template
+          // (`/api/agent-job-order`), which is not a reply. Their texts are
+          // left for Rafi, unanswered and unread. `whatsapp/client.ts` refuses
+          // anything else addressed to a Sourcing Hub number, so no other path
+          // can reach them either.
           //
           // An agent sending a document or photo is sending a candidate's CV.
           // The `agent_resume` worker hands it to the CRM, which reads it and
           // creates the candidate. That sends the agent nothing.
-          const resume = agent && isAgentResumeMessage(msg);
-          const handoff = agent && isAgentHandoffLine(msg.phoneNumberId);
-          if (resume || handoff) {
+          if (agent && isAgentResumeMessage(msg)) {
             if (await claimEvent(msg.wamid)) {
-              if (resume) {
-                await queue.enqueue(
-                  'agent_resume',
-                  {
-                    waId: msg.waId,
-                    wamid: msg.wamid,
-                    mediaId: msg.media!.id,
-                    mimeType: msg.media!.mimeType,
-                    filename: msg.media!.filename,
-                    phoneNumberId: msg.phoneNumberId,
-                  },
-                  { key: `agent-resume-${msg.wamid}` },
-                );
-                logger.info(
-                  { waId: msg.waId, wamid: msg.wamid, phoneNumberId: msg.phoneNumberId },
-                  'sourcing contact sent a file; queued as a possible agent résumé',
-                );
-              }
-              if (handoff) {
-                const staffName = String(policy.agent_staff?.name ?? '').trim();
-                const staffPhone = String(policy.agent_staff?.phone ?? '').trim();
-                // The worker's lock decides whether it is actually sent: an
-                // agent who already had it gets nothing.
-                await queue.enqueue(
-                  'agent_handoff',
-                  {
-                    waId: msg.waId,
-                    wamid: msg.wamid,
-                    phoneNumberId: msg.phoneNumberId,
-                    ...(staffName || staffPhone ? { staffName, staffPhone } : {}),
-                  },
-                  { key: `agent-handoff-${msg.wamid}` },
-                );
-              }
+              await queue.enqueue(
+                'agent_resume',
+                {
+                  waId: msg.waId,
+                  wamid: msg.wamid,
+                  mediaId: msg.media!.id,
+                  mimeType: msg.media!.mimeType,
+                  filename: msg.media!.filename,
+                  phoneNumberId: msg.phoneNumberId,
+                },
+                { key: `agent-resume-${msg.wamid}` },
+              );
+              logger.info(
+                { waId: msg.waId, wamid: msg.wamid, phoneNumberId: msg.phoneNumberId },
+                'sourcing contact sent a file; queued as a possible agent résumé (no reply)',
+              );
             }
             continue;
           }

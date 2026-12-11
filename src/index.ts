@@ -10,7 +10,6 @@ import { processOcrJob, sweepRunningExtractions } from './ocr/veris.js';
 import { reconcileCrmSync, syncCandidateToCrm } from './crm/sync.js';
 import { exportToAts } from './ats/export.js';
 import { processAgentResume } from './agents/resumes.js';
-import { processAgentHandoff } from './agents/handoff.js';
 import { processLineRedirect } from './whatsapp/redirect.js';
 import { AGENT_RESEND_SWEEP_MS, resendRefusedAgentNotices } from './agents/resend.js';
 import { ensureAtsCollections } from './ats/client.js';
@@ -139,21 +138,25 @@ function registerWorkers(): void {
   // the same kind of work, just slower per job.
   queue.register('agent_resume', processAgentResume, config.QUEUE_CONCURRENCY_CRM_SYNC);
 
-  // The one "contact the staff" message an agent can get, once per number,
-  // ever, and only on the hand-off line (`agents/handoff.ts`).
-  queue.register('agent_handoff', processAgentHandoff, config.QUEUE_CONCURRENCY_CRM_SYNC);
-
   // "For more details, please contact +91 98844 47455." on the lines that only
   // point people elsewhere, once per sender per day (`whatsapp/redirect.ts`).
   queue.register('line_redirect', processLineRedirect, config.QUEUE_CONCURRENCY_CRM_SYNC);
 
-  // Agents' texts used to be answered here. The bot never replies to an agent
-  // now (user rule, 2026-11-14) and the webhook queues no such job. A job
-  // queued before this deploy is dropped unanswered.
+  // Agents' texts used to be answered here, and later sent "contact the
+  // staff" once. The bot never replies to an agent now, on any line (user
+  // rules, 2026-11-14 and 2026-12-11), and the webhook queues neither job. A
+  // job queued before that deploy is dropped unanswered.
   queue.register(
     'agent_question',
     async (payload) => {
       logger.info({ wamid: payload.wamid }, 'leftover agent question dropped; agents get no bot replies');
+    },
+    config.QUEUE_CONCURRENCY_CRM_SYNC,
+  );
+  queue.register(
+    'agent_handoff',
+    async (payload) => {
+      logger.info({ wamid: payload.wamid }, 'leftover agent hand-off dropped; agents get no bot replies');
     },
     config.QUEUE_CONCURRENCY_CRM_SYNC,
   );

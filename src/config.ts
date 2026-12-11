@@ -326,14 +326,6 @@ const schema = z.object({
   WHATSAPP_AGENT_PHONE_NUMBER_ID: blankable(z.string().min(1).optional()),
 
   /**
-   * The one line on which an agent's message gets a reply: the "contact the
-   * staff" message, sent ONCE per agent number, ever (`agents/handoff.ts`).
-   * Every other line never replies to an agent. +91 63817 27653 by the user's
-   * choice (2026-11-14). Set empty to send it on no line.
-   */
-  WHATSAPP_AGENT_HANDOFF_PHONE_NUMBER_ID: z.string().default('1344483985421841'),
-
-  /**
    * Lines that only point people elsewhere (`whatsapp/redirect.ts`): anyone
    * who writes to one is sent `WHATSAPP_REDIRECT_MESSAGE` and nothing else,
    * at most once per sender, per line, per day (IST). Comma-separated; an

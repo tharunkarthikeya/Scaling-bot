@@ -23,7 +23,6 @@ process.env.MOCK_WHATSAPP_MEDIA = 'true';
 process.env.CRM_API_URL = 'https://crm.example.com';
 process.env.CRM_API_KEY = 'service-key';
 process.env.WHATSAPP_ATTENDANCE_PHONE_NUMBER_ID = '1344483985421841';
-process.env.WHATSAPP_AGENT_HANDOFF_PHONE_NUMBER_ID = '1344483985421841';
 // The defaults are what the user asked for; test those, not a local override.
 delete process.env.WHATSAPP_REDIRECT_LINES;
 delete process.env.WHATSAPP_REDIRECT_MESSAGE;

@@ -2,10 +2,10 @@
  * The webhook gate for Sourcing Hub senders, against an in-memory MongoDB.
  *
  * A file from a Sourcing Hub agent is queued as an agent résumé (once, even if
- * Meta delivers it twice); their text is dropped, never answered, except on
- * the hand-off line, where any message from them is queued for the one
- * "contact the staff" message (sent at most once; see agent-handoff-test). Clients and
- * associations, on any of their contact numbers, get nothing, and no Sourcing
+ * Meta delivers it twice); their text is dropped, never answered, on every
+ * line, the attendance line (+91 63817 27653) included: it used to send them
+ * "contact the staff" once, and since 2026-12-11 sends them nothing (see
+ * agent-silence-test). Clients and associations, on any of their contact numbers, get nothing, and no Sourcing
  * Hub number ever reaches the candidate conversation. A number on the CRM
  * suppression list gets nothing at all, on any line — except an active
  * employee's own attendance, on the attendance line, which it never takes away.
@@ -28,7 +28,7 @@ process.env.CRM_API_KEY = 'service-key';
 // Fixed here rather than read from `.env`, so the attendance-line checks test
 // the attendance line wherever this runs.
 process.env.WHATSAPP_ATTENDANCE_PHONE_NUMBER_ID = '1344483985421841';
-process.env.WHATSAPP_AGENT_HANDOFF_PHONE_NUMBER_ID = '1344483985421841';
+/** +91 63817 27653: the attendance line, where an agent used to get "contact the staff". */
 const HANDOFF_LINE = '1344483985421841';
 
 const { config } = await import('./config.js');
@@ -212,28 +212,23 @@ await check('text from an agent is dropped: no answer, no candidate flow, no rea
   });
   await settle();
   assert.equal(questionJobs.length, 0, 'an agent text was queued for an answer');
-  assert.equal(handoffJobs.length, 0, 'an agent off the hand-off line was queued for the staff contact');
+  assert.equal(handoffJobs.length, 0, 'an agent was queued for the staff contact');
   assert.equal(agentJobs.length, 0);
   assert.equal(inboundJobs.length, 0);
   assert.ok(!otherCalls.some((url) => url.endsWith('/messages')), 'something was sent to the agent');
 });
 
-await check('text from an agent on the hand-off line is queued once for the staff contact, with the staff', async () => {
+await check('text from an agent on +91 63817 27653 is dropped too: no "contact the staff", nothing', async () => {
   const message = { id: 'wamid.AGENT-HO-1', type: 'text', text: { body: 'What is the salary?' } };
   assert.equal(await deliver(AGENT, message, HANDOFF_LINE), 200);
   assert.equal(await deliver(AGENT, message, HANDOFF_LINE), 200); // Meta redelivers
   await settle();
-  assert.deepEqual(handoffJobs, [{
-    waId: AGENT,
-    wamid: 'wamid.AGENT-HO-1',
-    phoneNumberId: HANDOFF_LINE,
-    staffName: 'Zara',
-    staffPhone: '+91 98765 43210',
-  }]);
+  assert.equal(handoffJobs.length, 0, 'an agent was queued for the staff contact');
   assert.equal(questionJobs.length + agentJobs.length + inboundJobs.length, 0);
+  assert.ok(!otherCalls.some((url) => url.endsWith('/messages')), 'something was sent to the agent');
 });
 
-await check('a CV from an agent on the hand-off line goes to intake and to the staff-contact check', async () => {
+await check('a CV from an agent on +91 63817 27653 goes to intake only', async () => {
   await deliver(AGENT, {
     id: 'wamid.AGENT-HO-DOC',
     type: 'document',
@@ -241,11 +236,11 @@ await check('a CV from an agent on the hand-off line goes to intake and to the s
   }, HANDOFF_LINE);
   await settle();
   assert.equal(agentJobs.length, 1);
-  assert.equal(handoffJobs.length, 1);
+  assert.equal(handoffJobs.length, 0, 'an agent was queued for the staff contact');
   assert.equal(inboundJobs.length, 0);
 });
 
-await check('clients on the hand-off line get nothing', async () => {
+await check('clients on +91 63817 27653 get nothing', async () => {
   await deliver(CLIENT_CONTACTS[0]!, { id: 'wamid.CLIENT-HO', type: 'text', text: { body: 'Hi' } }, HANDOFF_LINE);
   await settle();
   assert.equal(handoffJobs.length + agentJobs.length + questionJobs.length + inboundJobs.length, 0);

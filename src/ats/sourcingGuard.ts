@@ -16,6 +16,8 @@ import { atsCollection, atsConfigured, ATS_COLLECTIONS } from './client.js';
 const REFRESH_MS = 15_000;
 
 let numbers = new Set<string>();
+/** The numbers a Sourcing Hub row holds for itself and its contacts; see `ownSourcingNumbersFrom`. */
+let ownNumbers = new Set<string>();
 let refreshedAt = 0;
 let refreshInFlight: Promise<number> | undefined;
 
@@ -105,10 +107,34 @@ export function sourcingNumbersFrom(row: Document): string[] {
   return [...out];
 }
 
+/**
+ * The numbers that are the Sourcing Hub contact's own: the row's phone fields
+ * and its contact persons', of every type and status. Never a number filed
+ * under anything else on the row.
+ *
+ * `sourcingNumbersFrom` is wider on purpose and reads every phone-shaped field
+ * at any depth, which includes `handlingStaff.phone`: the staff member who
+ * handles an agent. That is right for keeping people out of the candidate
+ * conversation and wrong for refusing sends, where it would cut that staff
+ * member off from their attendance replies and assignment notices. So this
+ * one reads the row's own phone fields and its contact list (the same two
+ * places the CRM's reply policy matches an agent on) and nothing nested
+ * anywhere else.
+ */
+export function ownSourcingNumbersFrom(row: Document): string[] {
+  const out = new Set<string>();
+  for (const [key, value] of Object.entries(row)) {
+    if (!isPhoneKey(key) && !isContactContainer(key)) continue;
+    for (const number of sourcingNumbersFrom({ [key]: value })) out.add(number);
+  }
+  return [...out];
+}
+
 /** Rebuilds the suppression set from every sourcing type and every active row. */
 export async function refreshSourcingContactNumbers(): Promise<number> {
   if (!atsConfigured()) {
     numbers = new Set();
+    ownNumbers = new Set();
     refreshedAt = Date.now();
     return 0;
   }
@@ -117,11 +143,14 @@ export async function refreshSourcingContactNumbers(): Promise<number> {
 
   refreshInFlight = (async () => {
     const next = new Set<string>();
+    const own = new Set<string>();
     const cursor = atsCollection(ATS_COLLECTIONS.sourcingClients).find({});
     for await (const row of cursor) {
       for (const number of sourcingNumbersFrom(row)) next.add(number);
+      for (const number of ownSourcingNumbersFrom(row)) own.add(number);
     }
     numbers = next;
+    ownNumbers = own;
     refreshedAt = Date.now();
     return next.size;
   })();
@@ -148,4 +177,20 @@ export async function isSourcingWhatsAppNumber(waId: string): Promise<boolean> {
   }
 
   return sourcingPhoneKeys(waId).some((key) => numbers.has(key));
+}
+
+/**
+ * True for a number that is a Sourcing Hub agent's, client's or association's
+ * own (`ownSourcingNumbersFrom`), whatever the row's status. The bot sends
+ * these numbers nothing but the job order template (`whatsapp/client.ts`).
+ *
+ * Throws when the directory cannot be read: not knowing is not permission.
+ */
+export async function isOwnSourcingNumber(waId: string): Promise<boolean> {
+  if (!atsConfigured()) return false;
+  if (!refreshedAt || Date.now() - refreshedAt >= REFRESH_MS) {
+    await refreshSourcingContactNumbers();
+  }
+
+  return sourcingPhoneKeys(waId).some((key) => ownNumbers.has(key));
 }

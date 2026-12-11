@@ -288,8 +288,9 @@ export interface CrmWhatsappReplyPolicy {
   sourcing_type?: string;
   /**
    * With `sourcing_type` `agent`: the staff member who handles that agent
-   * (`handlingStaff` in the Sourcing Hub), when one is assigned. The agent's
-   * one "contact the staff" message names this person. Absent from an older CRM.
+   * (`handlingStaff` in the Sourcing Hub), when one is assigned. Unused since
+   * 2026-12-11: it named the person in the "contact the staff" reply, and
+   * agents get no replies now. Absent from an older CRM.
    */
   agent_staff?: { name?: string; phone?: string };
 }
