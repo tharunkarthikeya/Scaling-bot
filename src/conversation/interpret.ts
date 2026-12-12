@@ -112,18 +112,57 @@ function normalise(text: string): string {
     .trim();
 }
 
-/** Yes/no in the three supported languages plus the romanisations candidates actually type. */
+/** Yes/no in the five supported languages plus the romanisations candidates actually type. */
 const AFFIRMATIVE = new Set(
   [
-    'y', 'ya', 'yes', 'yeah', 'yep', 'ok', 'okay', 'k', 'sure', 'correct', 'right', 'done',
-    'ஆம்', 'சரி', 'ஓகே', 'aam', 'sari', 'seri', 'aamaa',
-    'हाँ', 'हां', 'जी', 'ठीक', 'haan', 'ha', 'ji', 'thik', 'theek',
+    'y', 'ya', 'yaa', 'yes', 'yeah', 'yep', 'yup', 'ok', 'okay', 'k', 'sure', 'correct', 'right',
+    'done', 'yes sir', 'yes madam', 'ok sir',
+    'ஆம்', 'ஆமா', 'சரி', 'ஓகே', 'aam', 'aama', 'aamaa', 'aamam', 'sari', 'seri',
+    'हाँ', 'हां', 'जी', 'हाँ जी', 'ठीक', 'haan', 'haa', 'ha', 'han', 'ji', 'haan ji', 'thik', 'theek',
+    'అవును', 'సరే', 'avunu', 'sare',
+    'അതെ', 'ശരി', 'athe', 'shari',
   ].map(normalise),
 );
 
 const NEGATIVE = new Set(
-  ['n', 'no', 'nope', 'nahi', 'illai', 'இல்லை', 'வேண்டாம்', 'नहीं', 'ना', 'nahin'].map(normalise),
+  [
+    'n', 'no', 'nope', 'nah', 'no sir',
+    'illai', 'illa', 'இல்லை', 'வேண்டாம்', 'vendam', 'venda',
+    'नहीं', 'ना', 'nahi', 'nahin',
+    'కాదు', 'లేదు', 'kaadu', 'ledu',
+    'അല്ല', 'ഇല്ല', 'alla',
+  ].map(normalise),
 );
+
+/**
+ * The offered option a free-text value plainly names, if any.
+ *
+ * The interpreter sometimes reads a reply correctly and then hands it back as a
+ * `value` instead of an option id — "Singapore" at the country list, "yes" for
+ * "ya passport irukku". A choice step records only ids, so that value was
+ * thrown away and the candidate was told "That does not answer this question"
+ * about a perfectly good answer. This puts it back on the option it names.
+ *
+ * Deliberately narrow: the value must be an offered label (any language) or id
+ * exactly, or a bare yes/no word where the step offers yes/no. Anything looser
+ * stays a value, and the step's own rules decide what to do with it.
+ */
+export function optionNamedBy(value: string, choices: Choice[]): string | undefined {
+  const key = normalise(value);
+  if (!key || !choices.length) return undefined;
+
+  for (const choice of choices) {
+    if (normalise(choice.id.replace(/_/g, ' ')) === key) return choice.id;
+    for (const lang of CORE_LANGUAGES) {
+      const label = choice.label[lang];
+      if (label && normalise(label) === key) return choice.id;
+    }
+  }
+
+  if (choices.some((c) => c.id === 'yes') && AFFIRMATIVE.has(key)) return 'yes';
+  if (choices.some((c) => c.id === 'no') && NEGATIVE.has(key)) return 'no';
+  return undefined;
+}
 
 /**
  * Greetings, in the languages and spellings candidates actually send them.
@@ -558,6 +597,14 @@ export async function interpret(params: InterpretParams): Promise<Interpretation
 
         const value = typeof input.value === 'string' ? input.value.trim() : '';
         if (!value) return { kind: 'unclear', raw };
+
+        // A value that names one of the offered options is that option. Tried
+        // on the value first, then on what they actually typed.
+        const named = optionNamedBy(value, params.choices) ?? optionNamedBy(raw, params.choices);
+        if (named) {
+          logger.debug({ step: params.step.id, value, named }, 'value named an offered option');
+          return { kind: 'matched', ids: [named], raw };
+        }
         return { kind: 'value', value, raw };
       }
 

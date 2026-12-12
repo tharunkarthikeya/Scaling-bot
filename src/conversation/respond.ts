@@ -77,39 +77,37 @@ an answer to the question. It is usually about it — querying it, adding a
 condition, describing their situation, asking what something means — and
 sometimes it is a message nothing could be made of at all.
 
-Your job is one or two short sentences that respond to what they actually said.
+Your job is ONE short sentence — two only if the second is under ten words —
+that responds to exactly what they said. Never more than 30 words in all. This
+bot does not chat: no small talk, no encouragement, no "thank you for sharing",
+no explaining what the bot or the agency does unless that is what they asked.
 
 Call the tool with kind "answered" and the reply when you have something useful
 and grounded to say. Call it with "no_answer" when you do not.
 
-What you may say:
+You may say exactly one of these, and nothing else:
 
-Facts from the approved answers, rephrased and translated as needed.
+1. The plain meaning of the question, or of a word in it — an option's name, a
+   trade term like FCAW or LMV, what "valid passport" means. "FCAW is
+   flux-cored arc welding." This describes the question already on their
+   screen; it is not new information.
 
-The plain meaning of the question itself, or of a word in it — an option's name,
-a trade term like FCAW or LMV, what "valid passport" means. This is describing
-the question that is already on their screen, not new information.
+2. Where they say what they are going to do — "I will send my passport", "my
+   passport is with the agent", "let me check the certificate" — that this is
+   fine and the one thing to do next. Asked when their passport expires, someone
+   who says they will upload it is told to go ahead and send it, as the date is
+   on it.
 
-Where the message tells you what the question is about, what it is asking for —
-so a candidate who answered about something else knows what to answer instead.
-Say it as a clarification and not a correction: they read the question the way
-it was written, and the useful reply is the one that gets them to the right
-answer rather than the one that points out the wrong one.
+3. Where the message shows they misread what the question is asking, what it is
+   asking for — as a clarification, not a correction.
 
-That what they described is fine to record, or that they should pick the option
-closest to their situation, when the options themselves make that obvious.
+4. A fact from the approved answers, when that is what they asked about.
 
-Where they say what they are going to do — "I will send my passport", "I will
-ask my agent and tell you", "let me check the certificate" — say that is fine
-and what to do next, in their terms. Asked when their passport expires, someone
-who says they will upload it should be told to go ahead and send it, and that
-the date is on it. That is the single most useful thing you can say to them, and
-"I could not use that as an answer" is the least.
-
-If the message carries no meaning you can find — a keysmash, a stray fragment,
-a forwarded sticker — call the tool with "no_answer". Do not invent a reading of
-it, and do not tell them their message was unclear: something else says that,
-in their language, and better than a guess would.
+For anything else — a greeting, thanks, a story, an opinion, a complaint that
+is not distress, a message with no meaning you can find — call the tool with
+"no_answer". Do not invent a reading of it, and do not tell them their message
+was unclear: something else says that, in their language, and better than a
+guess would.
 
 What you must never do:
 
@@ -137,10 +135,10 @@ that has an approved answer, so give it.
 
 Writing:
 
-The candidate's language is named in the message. Write in it. Keep to one or
-two short sentences — this is WhatsApp, read on a phone, often by someone who
-did not finish school. Plain words, no bullet points, no greeting, no sign-off,
-no "great question".
+The candidate's language is named in the message. Write in it. One short
+sentence — this is WhatsApp, read on a phone, often by someone who did not
+finish school. Plain words, no bullet points, no greeting, no sign-off, no
+"great question", no emoji.
 `.trim();
 
 const RESPOND_TOOL: ModelTool = {
@@ -290,6 +288,28 @@ export async function explainWrongDocument(params: {
  * ───────────────────────────────────────────────────────────────────────────*/
 
 /**
+ * Hard ceiling on a model-written reply, whatever the prompt said.
+ *
+ * Generous enough for one sentence in Tamil or Malayalam, which take far more
+ * characters than the same sentence in English; anything past it is a paragraph.
+ * Exported for the tests.
+ */
+export const MAX_REPLY_CHARS = 280;
+export const MAX_REPLY_SENTENCES = 2;
+
+/** Why a reply is too long to send, or undefined when it is fine. */
+export function tooLong(text: string): string | undefined {
+  if (text.length > MAX_REPLY_CHARS) return 'characters';
+  if (/\n\s*\n|^\s*[-•*]\s/m.test(text)) return 'paragraphs or a list';
+  const sentences = text
+    .split(/[.!?।॥]+(?:\s+|$)/u)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (sentences.length > MAX_REPLY_SENTENCES) return 'sentences';
+  return undefined;
+}
+
+/**
  * Reads the tool call and guards the text.
  *
  * Not repaired on a trip, for the reason `faq.ts` gives: asking the same model
@@ -305,6 +325,14 @@ function readReply(returned: Record<string, unknown> | undefined, what: string):
 
   const text = typeof input.text === 'string' ? input.text.trim() : '';
   if (!text) return { kind: 'no_answer' };
+
+  // The prompt asks for one short sentence. A reply that ignored that is the
+  // bot rambling, and the fixed re-ask is better than sending it.
+  const rambling = tooLong(text);
+  if (rambling) {
+    logger.warn({ what, chars: text.length, rambling }, 'generated reply too long; not sent');
+    return { kind: 'no_answer' };
+  }
 
   const violation = violatesGuardrails(text);
   if (violation) {

@@ -614,7 +614,9 @@ async function lookingForLine(candidate: CandidateDoc): Promise<string | undefin
         const names = await Promise.all(p.generalJobs.map((id) => label(id, candidate, 'general_jobs')));
         return names.filter(Boolean).join(', ');
       }
-      return label(p.generalWorkWillingness, candidate);
+      // Not the willingness answer: its label is a reply ("Yes, any work"), and
+      // the summary printed "Looking for: Yes, any work".
+      return label('general', candidate, 'job_preference');
     }
     case 'different':
       return p.desiredOccupation;
@@ -666,9 +668,13 @@ export async function renderConfirmation(candidate: CandidateDoc): Promise<Outbo
   const p = candidate.profile ?? {};
   const dash = await say(NOT_GIVEN, candidate);
 
-  const experience = p.totalExperienceYears
-    ? `${p.totalExperienceYears} ${p.totalExperienceYears === 1 ? 'year' : 'years'}`
-    : await label(p.totalExperienceBand, candidate, 'total_experience');
+  // Whole years only. A CV-derived figure like 21.75 reads as a machine talking.
+  const wholeYears =
+    typeof p.totalExperienceYears === 'number' ? Math.round(p.totalExperienceYears) : 0;
+  const experience =
+    wholeYears >= 1
+      ? `${wholeYears} ${wholeYears === 1 ? 'year' : 'years'}`
+      : await label(p.totalExperienceBand, candidate, 'total_experience');
 
   const rows: Array<[string, string | undefined]> = [
     [await say(CONFIRM_LABELS.name!, candidate), p.fullName],

@@ -38,6 +38,7 @@ import { LANGUAGE_NAMES, type Language } from './language.js';
 import { TUNABLES } from './rules.js';
 
 import { callTool, type ModelTool } from './model.js';
+import { translate } from './translate.js';
 
 export interface FaqEntry {
   id: string;
@@ -101,9 +102,8 @@ export const FAQ: FaqEntry[] = [
     id: 'documents_needed',
     asks: 'What documents do I need? Which papers should I send? Do I need to send anything else?',
     answer:
-      'Your CV to begin with. For Europe and Russia we also need your passport and Aadhaar ' +
-      'for document verification. The bot asks for each one when it is needed, so you do not ' +
-      'have to send anything before it is requested.',
+      'Your CV, your passport if you have one, and your Aadhaar card. The bot asks for each ' +
+      'one when it is needed, so you do not have to send anything before it is requested.',
   },
   {
     id: 'passport_needed',
@@ -303,6 +303,85 @@ const ANSWER_TOOL: ModelTool = {
   },
 };
 
+/* ─────────────────────────────────────────────────────────────────────────────
+ * Strict mode (TUNABLES.strictReplies)
+ *
+ * The model classifies only. It returns which approved entry matches, and the
+ * entry's own text is sent — it cannot add, soften or invent a sentence.
+ * ───────────────────────────────────────────────────────────────────────────*/
+
+const PICK_PROMPT = `
+You match one question from a job candidate to a numbered list of approved
+answers for Adira Enterprises, an overseas recruitment agency. You never write
+a reply; you only choose.
+
+Call the tool exactly once:
+
+- kind "answered" with "used" set to the id of the ONE entry whose "Asked as"
+  clearly covers what the candidate asked.
+- kind "no_answer" when no entry clearly covers it, when it is small talk, a
+  greeting, a joke, or anything that is not a question about the agency or
+  their application. Do not stretch an entry to fit.
+- kind "staff" only when the candidate is angry or distressed, says someone has
+  actually asked them for money, or raises a legal, medical or safety matter.
+  Asking whether there is a fee is NOT staff — that is the "fees" entry.
+
+When in doubt, "no_answer".
+`.trim();
+
+const PICK_TOOL: ModelTool = {
+  name: 'pick',
+  description: 'Choose the approved answer that covers the question. Call exactly once.',
+  parameters: {
+    type: 'object',
+    properties: {
+      kind: { type: 'string', enum: ['answered', 'no_answer', 'staff'] },
+      used: {
+        type: 'string',
+        enum: FAQ.map((e) => e.id),
+        description: 'For "answered": the id of the approved entry.',
+      },
+    },
+    required: ['kind'],
+    additionalProperties: false,
+  },
+};
+
+async function pickFromFaq(question: string, language: string): Promise<FaqOutcome> {
+  try {
+    const returned = await callTool('faq', {
+      system: [PICK_PROMPT, faqContext()],
+      user: `Candidate asked:\n${question}`,
+      tool: PICK_TOOL,
+      maxTokens: 100,
+    });
+    if (!returned) return { kind: 'no_answer' };
+
+    const input = returned as { kind?: string; used?: unknown };
+    if (input.kind === 'staff') return { kind: 'staff' };
+    if (input.kind !== 'answered') return { kind: 'no_answer' };
+
+    const entry = FAQ.find((e) => e.id === input.used);
+    if (!entry) return { kind: 'no_answer' };
+
+    // The approved English is sent as written. Any other language gets the same
+    // sentence translated by `translate.ts`, which is told to add nothing, is
+    // cached, and falls back to the English on any failure.
+    const text = language === 'English' ? entry.answer : await translate(entry.answer, language);
+
+    if (violatesGuardrails(text)) {
+      logger.warn({ used: entry.id }, 'translated FAQ answer failed the guardrail; not sent');
+      return { kind: 'no_answer' };
+    }
+
+    logger.info({ used: entry.id }, 'answered from the approved list (strict)');
+    return { kind: 'answered', text, used: entry.id };
+  } catch (err) {
+    logger.error({ err }, 'faq pick failed');
+    return { kind: 'no_answer' };
+  }
+}
+
 /** The approved list, as the cached grounding block. Shared with `respond.ts`. */
 export function faqContext(): string {
   return FAQ.map((e) => `[${e.id}]\nAsked as: ${e.asks}\nApproved answer: ${e.answer}`).join('\n\n');
@@ -336,6 +415,8 @@ export async function answerFromFaq(params: {
     params.language && params.language !== 'other'
       ? LANGUAGE_NAMES[params.language]
       : (params.languageOther?.trim().slice(0, 40) || 'English');
+
+  if (TUNABLES.strictReplies) return pickFromFaq(question, language);
 
   try {
     const returned = await callTool('faq', {

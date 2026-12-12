@@ -100,7 +100,7 @@ import { captureAttachment, ingestionForMessage } from '../ingestion/whatsapp.js
 import { detectGlobalCommand, interpret } from './interpret.js';
 import { ModelUnavailableError } from './model.js';
 import { answerFromFaq } from './faq.js';
-import { explainWrongDocument, respondInContext } from './respond.js';
+import { explainWrongDocument, respondInContext, type RespondOutcome } from './respond.js';
 import {
   acceptedChoices,
   choices as renderChoices,
@@ -3208,10 +3208,20 @@ export async function handleInboundMessage(payload: {
 
     // Same rule as a flow question: one message carrying both the lead line and
     // the menu, not two bubbles for one event.
+    // A question we had no approved answer for was still a readable question:
+    // "I cannot answer that here", not "I could not use that as an answer".
     const lead =
       answer ??
-      (await renderMessage(voiceNoteUnread ? copy.VOICE_NOT_UNDERSTOOD : copy.UNCLEAR, candidate))
-        .body;
+      (
+        await renderMessage(
+          voiceNoteUnread
+            ? copy.VOICE_NOT_UNDERSTOOD
+            : interpretation.kind === 'unrelated'
+              ? copy.OUT_OF_SCOPE
+              : copy.UNCLEAR,
+          candidate,
+        )
+      ).body;
     const shape = await renderChoices(menu.prompt, options, candidate);
     await reply(candidate, { ...shape, body: `${lead}\n\n${shape.body}` }, current);
     return;
@@ -3428,6 +3438,16 @@ export async function handleInboundMessage(payload: {
       // Both are correct readings; only one of them used to produce a useful
       // message, and which one the candidate got was luck. This makes the two
       // paths converge on the same reply rather than leaving that to the prompt.
+      //
+      // Not in strict mode. There `unrelated` means a question to the agency and
+      // nothing else, so a miss on the approved list is a question we have no
+      // approved answer for — and a model-written sentence in its place is the
+      // rambling strict mode exists to stop.
+      if (TUNABLES.strictReplies) {
+        await reply(candidate, await renderRetry(step, candidate, copy.OUT_OF_SCOPE), step.id);
+        return;
+      }
+
       const asRemark = await respondInContext({
         question: step.prompt.en,
         options: acceptedChoices(step, candidate).map((c) => c.label.en),
@@ -3489,14 +3509,20 @@ export async function handleInboundMessage(payload: {
       // its output is guard-checked, and it records nothing. When it has
       // nothing safe to say — a genuine keysmash, a fragment — it declines and
       // the fixed line below is sent exactly as before.
-      const replied = await respondInContext({
-        question: step.prompt.en,
-        options: acceptedChoices(step, candidate).map((c) => c.label.en),
-        context: step.expects?.context,
-        message: interpretation.raw,
-        language: candidate.language,
-        languageOther: candidate.languageOther,
-      });
+      //
+      // Strict mode skips it. There the interpreter keeps "I will upload my
+      // passport" in `related`, so what reaches `unclear` is thanks, small talk,
+      // emoji and noise — and a model reply to those is the bot chatting.
+      const replied: RespondOutcome = TUNABLES.strictReplies
+        ? { kind: 'no_answer' }
+        : await respondInContext({
+            question: step.prompt.en,
+            options: acceptedChoices(step, candidate).map((c) => c.label.en),
+            context: step.expects?.context,
+            message: interpretation.raw,
+            language: candidate.language,
+            languageOther: candidate.languageOther,
+          });
 
       if (replied.kind === 'staff') {
         await ask(candidate, copy.OTHER_PROMPT, copy.OTHER_CHOICES, MENU.other);

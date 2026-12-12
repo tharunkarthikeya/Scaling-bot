@@ -2148,11 +2148,15 @@ await check('asking for a person is understood in every language we ship', () =>
   }
 });
 
-await check('the interpreter is told what "related" is, and what "unclear" now costs', () => {
+await check('the interpreter is told what "related" and "unclear" are, and that the bot does not chat', () => {
   // The tool accepts the classification; the prompt is what makes it usable.
   // A classification the tool offers and the prompt never explains is dead.
   assert.match(INTERPRETER_PROMPT, /- related/);
-  assert.match(INTERPRETER_PROMPT, /handed to a member of staff/);
+  assert.match(INTERPRETER_PROMPT, /- unclear/);
+  // Strict replies (2026-12-12): small talk is re-asked, never conversed with,
+  // and a typed option at a button question comes back as that option's id.
+  assert.match(INTERPRETER_PROMPT, /This bot does not chat/);
+  assert.match(INTERPRETER_PROMPT, /return "matched" with that id/);
 });
 
 /* ------------------------------------------------------------------ */

@@ -334,6 +334,11 @@ export async function questionsForOccupation(params: {
   language: Language | undefined;
   languageOther?: string;
 }): Promise<GeneratedQuestion[]> {
+  // Switched off in rules.ts: the model writes no questions, and the candidate
+  // is asked only the hand-written ones. An empty list is the documented
+  // "no trade questions, carry on" outcome.
+  if (!TUNABLES.generatedTradeQuestions) return [];
+
   const occupation = params.occupation.trim().slice(0, 120);
   if (occupation.length < 2) return [];
 

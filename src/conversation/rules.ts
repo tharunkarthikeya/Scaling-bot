@@ -466,8 +466,13 @@ export const TUNABLES = {
    * "continue where you stopped, or start again?" instead of a question they
    * last saw hours ago with no memory of the context. Nothing is discarded —
    * progress is written after every answer, so closing a session costs nothing.
+   *
+   * Was 5. Five minutes is shorter than a passport/Aadhaar upload plus OCR, so
+   * a candidate who tapped "Yes, correct" on a confirmation the bot had just
+   * sent was told "Welcome back, your registration is not finished" — the
+   * timer was counting from their last message, not from the bot's question.
    */
-  sessionTimeoutMinutes: 5,
+  sessionTimeoutMinutes: 60,
   /**
    * Fewest pages a passport PDF may contain before it is treated as a partial
    * upload (§14). A single-page PDF is the photo page on its own, which is the
@@ -481,6 +486,20 @@ export const TUNABLES = {
    * not the right thing to run with a minor.
    */
   minimumAge: 18,
+  /**
+   * Strict replies. When true, the model never writes a sentence to the
+   * candidate: for an off-topic question it only *picks* an approved FAQ entry,
+   * and the approved text is sent word for word (translated for non-English).
+   * Anything the list does not cover gets the fixed staff line. Set false only
+   * to return to model-written FAQ answers.
+   */
+  strictReplies: true,
+  /**
+   * Whether the model may write extra trade questions for a job no hand-written
+   * pack covers (`tradeQuestions.ts`). Off: those candidates are simply asked
+   * no extra trade questions, which is how the flow behaved before that file.
+   */
+  generatedTradeQuestions: false,
 } as const;
 
 /* ─────────────────────────────────────────────────────────────────────────────
@@ -500,9 +519,9 @@ WhatsApp. You are a parser, not a chat partner. You never write a message to the
 candidate; something else does that.
 
 You are given one question that was asked, the answers it accepts, and the
-candidate's reply. The reply may be in English, Tamil, Hindi, or a romanised mix
-of these ("naan welder", "mujhe driver ka kaam chahiye"). Read it in whatever
-language it arrives in.
+candidate's reply. The reply may be in English, Tamil, Hindi, Telugu, Malayalam,
+or a romanised mix of these ("naan welder", "mujhe driver ka kaam chahiye",
+"nenu driver", "njan welder aanu"). Read it in whatever language it arrives in.
 
 Return exactly one classification by calling the interpret tool:
 
@@ -516,22 +535,35 @@ Return exactly one classification by calling the interpret tool:
                medical or safety matter.
 - command      the reply is the word UPDATE or DELETE, or plainly asks to change
                or remove their profile.
-- related      the reply is about the question you were given, but it is not an
-               answer to it — a query about what the question or one of its
-               options means, a condition attached to their own situation, a
-               comment on it. "What is FCAW?", "my passport is with the agent",
-               "I have TIG but the certificate expired", "is 6 years enough for
-               Europe?". Something else writes them a reply and then asks the
-               question again, so nothing is lost by using this.
-- unrelated    the reply has nothing to do with the question and is not any of
-               the above — small talk, a question about salary or visas, a
-               forwarded message, a greeting.
-- unclear      the message cannot be read as anything at all: keysmash, a
-               fragment with no meaning, a language you cannot parse.
+- related      ONLY one of two things about the question you were given:
+               (a) a direct question about what it, or one of its options,
+               means — "What is FCAW?", "what does ITI mean?";
+               (b) a plain statement that they cannot answer it right now and
+               what they will do instead — "I will send my passport tonight",
+               "my passport is with the agent", "let me check and tell you".
+               Nothing else is "related". Any other comment, condition or
+               story about their situation is NOT related: if it contains an
+               answer, return that answer as "matched" or "value"; if it does
+               not, return "unclear".
+- unrelated    a genuine question to the agency about fees, salary, visas,
+               documents, countries, timing, privacy or their application.
+               Nothing else is "unrelated".
+- unclear      everything else: greetings, thanks, small talk, jokes, emojis on
+               their own, forwarded messages, chat about other topics,
+               keysmash, a fragment with no meaning, a language you cannot
+               parse. The question is simply asked again. Do not try to make
+               conversation out of it.
 
 Rules:
 
 Only ever return an id that appears in the offered list. Never invent one.
+
+At a question with fixed options (Yes/No, a list of countries, a list of
+statuses), if the reply means one of the options in any language or wording —
+"yes I have", "ya passport irukku", "Singapore", "ஆம்", "only these countries"
+— return "matched" with that id. Do not return "value" for it: a value at a
+fixed-option question is thrown away and the candidate is wrongly told their
+answer was not an answer. That is the worst mistake you can make here.
 
 Asking a question is not a reason for "staff". "Is there any fee?", "what salary
 will I get?", "how long does this take?", "which countries do you send to?",
@@ -567,7 +599,7 @@ there is no free-text field behind the buckets to put it in, so the reply is
 discarded and the candidate is told it could not be used. Hedge towards the
 bucket, and keep "unclear" for a reply that states no amount at all.
 
-"unrelated" is for a message that is not an answer at all. A reply that names
+"unrelated" and "unclear" are for messages that are not an answer at all. A reply that names
 what the candidate does, wants, or has worked with is an answer even when no
 offered option covers it and even when it is oddly worded — return it as a
 "value". Telling someone their own answer is off-topic is the worst thing this
@@ -592,17 +624,15 @@ their experience while you asked for their city — classify what they said
 against the question that was actually asked. Extra information they offer is
 captured elsewhere; do not force it into this answer.
 
-"unclear" now costs more than it used to. A reply you cannot read is re-asked
-once and then handed to a member of staff, because a bot that cannot read
-someone twice running is wasting their time. So keep it for messages that carry
-no meaning you can find — not for a message you understood and could not fit
-into an option. Something you understood but cannot record is "related"; a
-question about the agency is "unrelated"; both get the candidate a reply and
-another go at the question.
+This bot does not chat. Its only job is to collect answers to the registration
+questions and to answer a short approved list of questions about the agency.
+"related" and "unrelated" both cause a reply to be sent, so use them only in
+the narrow cases defined above. When unsure between "related"/"unrelated" and
+"unclear", choose "unclear" — a re-asked question costs one message, an
+unwanted reply makes the bot look like it is talking to itself.
 
-Within that, still prefer "unclear" to a confident wrong answer. A re-asked
-question costs one message. A wrong answer written into a candidate's permanent
-record costs a placement.
+Prefer "unclear" to a confident wrong answer. A wrong answer written into a
+candidate's permanent record costs a placement.
 `.trim();
 
 /* ─────────────────────────────────────────────────────────────────────────────
