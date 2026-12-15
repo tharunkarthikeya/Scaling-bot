@@ -294,6 +294,18 @@ const schema = z.object({
   WHATSAPP_SLA_ALERT_TEMPLATE_LANG: z.string().default('en'),
 
   /**
+   * Approved template that carries the CRM's staff call report, a PDF, to the
+   * administrator it is for. `POST /api/staff-call-report` sends it. Its body
+   * is listed in `callReportParameters` (`staff/call-report.ts`). It has to be
+   * approved on the same account as the other staff templates.
+   *
+   * Unset disables the send, and the endpoint answers
+   * `call_report_template_not_configured`.
+   */
+  WHATSAPP_CALL_REPORT_TEMPLATE: blankable(z.string().min(1).optional()),
+  WHATSAPP_CALL_REPORT_TEMPLATE_LANG: z.string().default('en'),
+
+  /**
    * Approved template that tells the CRM's Sourcing Hub agents about a new job
    * order. `POST /api/agent-job-order` sends it, one agent per call. The body
    * parameters are listed in `agentJobOrderParameters` (`agents/notify.ts`).

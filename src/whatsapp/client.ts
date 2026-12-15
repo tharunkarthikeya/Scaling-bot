@@ -124,7 +124,13 @@ async function refuseSourcingRecipient(body: unknown, allow?: Allowance): Promis
  * the same token either way; where they do not, calling the second number with
  * the first's token is a 401 nobody would attribute to configuration.
  */
-async function graphPost(path: string, body: unknown, from?: FromNumber, allow?: Allowance): Promise<any> {
+async function graphPost(
+  path: string,
+  body: unknown,
+  from?: FromNumber,
+  allow?: Allowance,
+  copyToInbox = true,
+): Promise<any> {
   await refuseSourcingRecipient(body, allow);
 
   const res = await fetch(`${graphBaseUrl}/${path}`, {
@@ -151,7 +157,7 @@ async function graphPost(path: string, body: unknown, from?: FromNumber, allow?:
   // Meta reports what became of a message and never what it said, so the CRM's
   // inbox is told here, where every send passes (`crm/inbox-relay.ts`). Only
   // noted: handing it over happens later and elsewhere, and cannot fail this.
-  copySentForInbox(path.split('/')[0] ?? '', body, json);
+  if (copyToInbox) copySentForInbox(path.split('/')[0] ?? '', body, json);
 
   return json;
 }
@@ -586,6 +592,93 @@ export async function sendSlaAlertTemplate(
     parameters,
     staffNotificationLine(from),
   );
+}
+
+/**
+ * Puts a file on WhatsApp's side, from one of our lines, and returns its id.
+ *
+ * Only that line can send it, and only the message it is then named in shows
+ * it to anybody, which is why a PDF of the staff's figures goes this way
+ * rather than as a public link. Spends from the media budget: it is a file
+ * transfer, not a message.
+ */
+async function uploadMedia(line: string, data: Buffer, mimeType: string, filename: string): Promise<string> {
+  await budgets.media.acquire();
+
+  const form = new FormData();
+  form.append('messaging_product', 'whatsapp');
+  form.append('type', mimeType);
+  form.append('file', new Blob([new Uint8Array(data)], { type: mimeType }), filename);
+
+  const res = await fetch(`${graphBaseUrl}/${line}/media`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${accessTokenFor(line)}` },
+    body: form,
+  });
+  const json = (await res.json().catch(() => ({}))) as any;
+  if (!res.ok || !json?.id) {
+    const err = json?.error ?? {};
+    throw new WhatsAppApiError(
+      err.message ?? `Graph API ${res.status} on a media upload`,
+      res.status,
+      err.code,
+      err.error_subcode,
+    );
+  }
+  return String(json.id);
+}
+
+/**
+ * Sends one administrator the staff call report, the PDF in the template's
+ * document header.
+ *
+ * Not copied to the CRM's shared inbox, as every other send is: staff who may
+ * read this line's chats there would read everyone's figures.
+ *
+ * Parameter order is fixed by `callReportParameters` in `staff/call-report.ts`.
+ */
+export async function sendCallReportTemplate(
+  to: string,
+  parameters: string[],
+  pdf: { data: Buffer; filename: string },
+  from?: FromNumber,
+): Promise<SendResult> {
+  const name = config.WHATSAPP_CALL_REPORT_TEMPLATE;
+  if (!name) throw new Error('WHATSAPP_CALL_REPORT_TEMPLATE is not configured');
+  const line = staffNotificationPhoneNumberId(from);
+
+  if (config.SHADOW_MODE) {
+    logger.info({ to, template: name, parameters, from: line }, 'shadow mode: template suppressed');
+    return { shadowed: true };
+  }
+
+  const mediaId = await uploadMedia(line, pdf.data, 'application/pdf', pdf.filename);
+  await budgets.replies.acquire();
+
+  const json = await graphPost(
+    `${line}/messages`,
+    {
+      messaging_product: 'whatsapp',
+      to,
+      type: 'template',
+      template: {
+        name,
+        language: { code: config.WHATSAPP_CALL_REPORT_TEMPLATE_LANG },
+        components: [
+          {
+            type: 'header',
+            parameters: [{ type: 'document', document: { id: mediaId, filename: pdf.filename } }],
+          },
+          { type: 'body', parameters: parameters.map((text) => ({ type: 'text', text })) },
+        ],
+      },
+    },
+    line,
+    undefined,
+    false,
+  );
+
+  return { wamid: json?.messages?.[0]?.id, shadowed: false };
 }
 
 /**

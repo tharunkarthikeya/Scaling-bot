@@ -27,6 +27,7 @@ import { markAsRead, sendText } from './whatsapp/client.js';
 import { captureAttachment } from './ingestion/whatsapp.js';
 import { ingestionRows, oldestUnfinishedAgeMs, IN_FLIGHT_STATUSES } from './ingestion/ledger.js';
 import { record, renderMetrics } from './metrics/index.js';
+import { sendCallReport } from './staff/call-report.js';
 import { notifyAdminsOfSlaBreach, notifyStaffOfAssignment } from './staff/notify.js';
 import { notifyAgentOfJobOrder } from './agents/notify.js';
 import { recordAgentDeliveryFailure } from './agents/resend.js';
@@ -662,6 +663,36 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
               .map(text)
               .filter((id): id is string => !!id)
           : undefined,
+      });
+    });
+
+    /**
+     * The CRM sending its staff call report, a PDF, to one administrator.
+     *
+     * The CRM chooses the person and sends their id; the number is read from
+     * their CRM account. Always 200 when well formed, with `sent` and a
+     * `reason` in the body, like the relays around it.
+     */
+    app.post('/api/staff-call-report', async (req, res) => {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const text = (value: unknown): string =>
+        typeof value === 'string' || typeof value === 'number' ? String(value).trim() : '';
+
+      const pdf = Buffer.from(text(body.pdf_base64), 'base64');
+      if (!text(body.recipient_id) || !text(body.period) || pdf.subarray(0, 5).toString('latin1') !== '%PDF-') {
+        return res.code(400).send({ error: 'recipient_id, period and pdf_base64 (a PDF) are required' });
+      }
+
+      return sendCallReport({
+        recipient_id: text(body.recipient_id),
+        period: text(body.period),
+        calls: text(body.calls),
+        picked: text(body.picked),
+        missed: text(body.missed),
+        talked_later: text(body.talked_later),
+        talk_time: text(body.talk_time),
+        filename: text(body.filename) || 'staff-call-report.pdf',
+        pdf,
       });
     });
 
