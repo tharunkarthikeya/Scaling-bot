@@ -77,6 +77,21 @@ export function exhausted(slot: DocumentSlot | undefined): boolean {
 }
 
 /**
+ * Keywords short enough to turn up inside other words. A photo saved from a chat
+ * is called "WhatsApp Image 2026-01-02.jpeg", and the "pp" in that filed every
+ * one of them as a passport. "CV" is not here: no ordinary word contains it, and
+ * people glue it to their name.
+ */
+const WHOLE_WORDS: ReadonlySet<string> = new Set(['pp', 'dl', 'uid', 'iti']);
+
+function mentions(haystack: string, keyword: string): boolean {
+  const wanted = keyword.toLowerCase();
+  return WHOLE_WORDS.has(wanted)
+    ? new RegExp(`(?<!\\p{L})${wanted}(?!\\p{L})`, 'u').test(haystack)
+    : haystack.includes(wanted);
+}
+
+/**
  * Works out which slot an inbound file belongs to.
  *
  * A caption or filename that names a document wins, because a candidate who
@@ -85,14 +100,14 @@ export function exhausted(slot: DocumentSlot | undefined): boolean {
  */
 export function attributeInboundDocument(
   candidate: CandidateDoc,
-  hints: { caption?: string; filename?: string; expecting?: string },
+  hints: { caption?: string; filename?: string; mimeType?: string; expecting?: string },
 ): string {
   const haystack = `${hints.caption ?? ''} ${hints.filename ?? ''}`.toLowerCase();
   const reachable = documentsInBranch(candidate);
 
   if (haystack.trim()) {
     for (const req of reachable) {
-      if (req.keywords.some((kw) => haystack.includes(kw.toLowerCase()))) return req.id;
+      if (req.keywords.some((kw) => mentions(haystack, kw))) return req.id;
     }
   }
 
@@ -113,8 +128,76 @@ export function attributeInboundDocument(
   // conversation was actually about. It was then sent to the resume extractor,
   // which is the wrong endpoint for a passport, and the candidate was told
   // "CV received".
-  const outstanding = reachable.find((req) => !isResolved(withMissingSlots(candidate.documents)[req.id]));
-  return (outstanding ?? reachable[0]!).id;
+  const slots = withMissingSlots(candidate.documents);
+  const outstanding = reachable.find(
+    (req) => isAskedFor(req.id, candidate, slots) && !isResolved(slots[req.id]),
+  );
+  if (outstanding) return outstanding.id;
+
+  // Everything is in, and nothing says what this is. A photo goes with the
+  // certificates. Filed as a CV it would take the place of the real one.
+  const certificates = hints.mimeType?.startsWith('image/')
+    ? reachable.find((req) => req.id === 'certificate')
+    : undefined;
+  return (certificates ?? reachable[0]!).id;
+}
+
+/**
+ * Whether this conversation ever asks for a document, as opposed to filing it
+ * when it turns up. Nobody is waiting for a driving licence, so an empty slot
+ * for one says nothing about the photo that has just arrived.
+ */
+function isAskedFor(
+  id: string,
+  candidate: CandidateDoc,
+  slots: Record<string, DocumentSlot>,
+): boolean {
+  if (candidate.enquiry === 'b2b') return true;
+  if (id === 'aadhaar_back') return isResolved(slots.aadhaar) && !aadhaarFullyRead(candidate);
+  return id === 'cv' || id === 'passport' || id === 'aadhaar';
+}
+
+/** What job adverts are made of. Three of these in one caption is an advert. */
+const ADVERT_PARTS: RegExp[] = [
+  /\b(?:urgent(?:ly)?|hiring|require(?:d|ments?)|vacanc(?:y|ies)|wanted|openings?|walk.?in|client interview)\b/i,
+  /\b(?:salary|basic pay|per month|overtime|ot|sgd|aed|sar|qar|kwd|omr|bhd|usd)\b/i,
+  /\b(?:food|accomm?odation|transport|ticket|visa)\b/i,
+  /\b(?:contact|call|whatsapp|apply now|interested candidates?|(?:send|share) (?:your )?(?:cv|resume))\b/i,
+  /\b(?:positions?|category|qualification|experience required|age limit|location|duty hours)\b/i,
+  /\+?\d[\d\s-]{8,}\d/,
+];
+
+/** Somebody writing about themselves, however much of the above they mention. */
+const OWN_WORDS = /\b(?:i am|i['’]?m|i have|i need|i want|my|curriculum|bio.?data)\b/i;
+
+/** Shorter than this is a remark about the picture. Adverts run to paragraphs. */
+const SHORTEST_ADVERT = 120;
+
+/**
+ * Whether the caption on a picture is a job advert.
+ *
+ * Candidates forward adverts to ask whether the job is still open. The picture
+ * is not one of their documents, and the caption is the question.
+ */
+export function looksLikeAdvert(caption: string | undefined): boolean {
+  const text = caption?.trim() ?? '';
+  if (text.length < SHORTEST_ADVERT || OWN_WORDS.test(text)) return false;
+  return ADVERT_PARTS.filter((part) => part.test(text)).length >= 3;
+}
+
+/** Shorter than this, the text read off a picture says nothing about what it is. */
+const SHORTEST_POSTER_TEXT = 60;
+
+/**
+ * Whether the text read off a picture is a job advert.
+ *
+ * The same test as a caption, without the caption's limits: a poster is short
+ * on sentences, and "my" on a poster is nobody's own words.
+ */
+export function looksLikeAdvertText(text: string | undefined): boolean {
+  const flat = text?.replace(/\s+/g, ' ').trim() ?? '';
+  if (flat.length < SHORTEST_POSTER_TEXT) return false;
+  return ADVERT_PARTS.filter((part) => part.test(flat)).length >= 3;
 }
 
 /**
@@ -161,6 +244,8 @@ export function documentSummary(
   for (const req of DOCUMENTS) {
     const slot = slots[req.id]!;
     if (slot.status === 'pending') continue;
+    // Not one of their documents: a job they would like.
+    if (req.id === 'job_poster') continue;
     if (isResolved(slot) && slot.status !== 'unavailable') received.push(req.id);
     else pending.push(req.id);
   }

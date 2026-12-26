@@ -543,15 +543,25 @@ export interface CandidateDoc {
   /** The step whose answer the next inbound message is presumed to be. */
   currentStep?: string;
   /**
-   * The flow question a resume or reminder prompt displaced.
+   * The flow question a menu or reminder was opened over.
    *
-   * There is only one open-step pointer, and a prompt offering "Continue" or
-   * "Restart" has to hold it — otherwise the candidate's tap is read as an
-   * answer to whatever was underneath. This is where the question underneath
-   * waits, so "Continue session" can put it back rather than merely recomputing
-   * the next one. Cleared the moment it is used, and by a restart.
+   * There is only one open-step pointer, and the menu has to hold it —
+   * otherwise a tap on it is read as an answer to whatever was underneath. The
+   * question waits here, so that "Continue", or simply typing the answer, goes
+   * back to it. Cleared when the next question is asked, and by a restart.
    */
   resumeStep?: string;
+  /** The question or menu last put on their screen, and when. */
+  stepShown?: { step: string; at: Date };
+  /**
+   * How often the open question has been repeated, by reason.
+   *
+   * What keeps four unreadable messages from getting four copies of the same
+   * question (`TUNABLES.repeatQuietMinutes`). Starts again on the next step.
+   */
+  reasked?: { step: string; kinds: Record<string, { count: number; at: Date }> };
+  /** The last button tapped, so that the same tap sent twice is answered once. */
+  lastTap?: { wamid: string; contextWamid?: string; replyId: string; at: Date };
   /** Partial selection for a multi-select step, held until the candidate taps Done. */
   pendingMulti?: { step: string; selected: string[] };
   /**
@@ -567,8 +577,8 @@ export interface CandidateDoc {
   editQueue?: string[];
   /**
    * Consecutive replies we could not make sense of. Reset by any answer that
-   * lands. Past the limit the conversation goes to a person rather than asking
-   * the same question a fourth time.
+   * lands. Decides the wording of the next re-ask, and shows in the logs which
+   * questions are worded badly.
    */
   unclearCount?: number;
 
@@ -761,13 +771,16 @@ export interface CandidateDoc {
   /**
    * When the idle session was closed.
    *
-   * A candidate who goes quiet mid-registration has their session ended after
-   * `TUNABLES.sessionTimeoutMinutes`. Nothing is lost — progress is written after
-   * every answer — but the next message is greeted with "continue where you
-   * stopped, or start again?" rather than silently resuming a conversation the
-   * candidate has forgotten the context of.
+   * Set after `TUNABLES.sessionTimeoutMinutes` of silence mid-registration,
+   * without a message to the candidate. Nothing is lost: progress is written
+   * after every answer, and their next message carries on from the same question.
    */
   sessionEndedAt?: Date;
+  /**
+   * Job posters they forwarded (`conversation/poster.ts`). `toldAt` is when the
+   * bot last answered one, so that several sent together get one reply.
+   */
+  jobPosters?: { count: number; lastAt: Date; toldAt?: Date };
 
   completedAt?: Date;
   /** §23. The record is tombstoned, not dropped — a minimum audit trail survives. */
@@ -1153,6 +1166,8 @@ export interface AuditEventDoc {
     | 'reminder_sent'
     | 'session_timed_out'
     | 'application_status_changed'
+    /** A job poster was recognised and kept apart from their documents. */
+    | 'job_poster_received'
     /**
      * What the passport extractor read about the booklet's expiry (§12).
      *
@@ -1737,6 +1752,48 @@ export async function findTurn(
     { projection: { turns: { $elemMatch: { wamid, direction } } } },
   );
   return session?.turns?.[0];
+}
+
+/**
+ * What was said before and after one inbound message, oldest first.
+ *
+ * In the order things were stored rather than by clock: Meta stamps a message on
+ * arrival at its servers and we stamp our own, and the two clocks differ by
+ * more than the gap between two quick messages. The clock only decides where the
+ * message itself is in an earlier sitting.
+ */
+export async function turnsAround(
+  message: MessageDoc,
+  look = 30,
+): Promise<{ before: MessageDoc[]; after: MessageDoc[] }> {
+  const session = await messages().findOne(
+    { waId: message.waId, open: true },
+    { projection: { turns: { $slice: -look } } },
+  );
+  const turns = session?.turns ?? [];
+  const index = turns.findIndex(
+    (turn) => turn.direction === 'inbound' && !!turn.wamid && turn.wamid === message.wamid,
+  );
+  if (index >= 0) return { before: turns.slice(0, index), after: turns.slice(index + 1) };
+  return {
+    before: turns.filter((turn) => turn.at <= message.at),
+    after: turns.filter((turn) => turn.at > message.at),
+  };
+}
+
+/** Whether a file came in within `seconds` of a message, before it or after. */
+export async function fileNear(message: MessageDoc, seconds: number): Promise<boolean> {
+  const session = await messages().findOne(
+    { waId: message.waId, open: true },
+    { projection: { turns: { $slice: -30 } } },
+  );
+  return (session?.turns ?? []).some(
+    (turn) =>
+      turn.direction === 'inbound' &&
+      !!turn.mediaId &&
+      turn.rawType !== 'sticker' &&
+      Math.abs(turn.at.getTime() - message.at.getTime()) <= seconds * 1000,
+  );
 }
 
 /** Records that Meta could not deliver an outbound message. */

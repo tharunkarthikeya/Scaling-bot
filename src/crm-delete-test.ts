@@ -1,8 +1,8 @@
 /** A CRM deletion releases the matching WhatsApp identity for re-registration. */
 import assert from 'node:assert/strict';
-import { MongoMemoryServer } from 'mongodb-memory-server';
+import { createTestMongo } from './testing/mongo.js';
 
-const mongo = await MongoMemoryServer.create();
+const mongo = await createTestMongo();
 process.env.MONGODB_URI = mongo.getUri();
 process.env.MONGODB_DB = 'crm_delete_test';
 process.env.REDIS_URL = '';

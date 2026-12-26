@@ -4,7 +4,12 @@ import { connectDb, closeDb } from './db/client.js';
 import { ensureIndexes } from './db/models.js';
 import { ensureStorageRoot, storageDriver } from './storage/index.js';
 import { queue, withCandidateLock } from './queue/index.js';
-import { endIdleSessions, handleInboundMessage, sendReminders } from './conversation/engine.js';
+import {
+  endIdleSessions,
+  handleInboundMessage,
+  noteSlowDocument,
+  sendReminders,
+} from './conversation/engine.js';
 import { validateCopy } from './conversation/validate.js';
 import { processOcrJob, sweepRunningExtractions } from './ocr/veris.js';
 import { reconcileCrmSync, syncCandidateToCrm } from './crm/sync.js';
@@ -34,14 +39,9 @@ const STAFF_DIRECTORY_REFRESH_MS = 5 * 60 * 1000;
 /**
  * How often idle registration sessions are closed.
  *
- * Runs against a five-minute timeout, so it has to be frequent — this interval
- * is the lag between a session lapsing and the candidate being told, so it must
- * stay well under the timeout itself.
- *
- * Closing a session both records that it lapsed, which is what lets the CRM see
- * where registrations are being abandoned, and pushes the continue-or-restart
- * choice. A missed sweep only delays that: the same choice is offered on the
- * candidate's next message either way.
+ * Closing one records that it lapsed, which is what lets the CRM see where
+ * registrations are being abandoned. Nothing is sent, and a missed sweep costs
+ * nothing: the next message reopens the session either way.
  */
 const SESSION_SWEEP_MS = 60 * 1000;
 
@@ -114,6 +114,12 @@ function registerWorkers(): void {
   queue.register(
     'inbound_message',
     (payload) => withCandidateLock(payload.waId, () => handleInboundMessage(payload)),
+    config.QUEUE_CONCURRENCY_INBOUND,
+  );
+
+  queue.register(
+    'document_note',
+    (payload) => withCandidateLock(payload.waId, () => noteSlowDocument(payload)),
     config.QUEUE_CONCURRENCY_INBOUND,
   );
 
@@ -231,6 +237,7 @@ async function main(): Promise<void> {
     // scraped, and a metrics endpoint that shows every queue empty because this
     // process happens not to consume them is worse than no endpoint at all.
     queue.observe('inbound_message');
+    queue.observe('document_note');
     queue.observe('ocr');
     queue.observe('crm_sync');
     queue.observe('ats_export');

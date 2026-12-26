@@ -25,7 +25,7 @@
  */
 import os from 'node:os';
 import path from 'node:path';
-import { MongoMemoryServer } from 'mongodb-memory-server';
+import { createTestMongo } from './testing/mongo.js';
 import { ObjectId } from 'mongodb';
 import type { CandidateDoc } from './db/models.js';
 
@@ -58,7 +58,7 @@ function heading(text: string): void {
  * the real deployment by accident.
  * ──────────────────────────────────────────────────────────────────────────*/
 
-const mongo = await MongoMemoryServer.create();
+const mongo = await createTestMongo();
 
 process.env.MONGODB_URI = mongo.getUri();
 process.env.MONGODB_DB = 'adira_e2e_ats_bot';

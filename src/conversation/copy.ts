@@ -276,11 +276,26 @@ export const DOCUMENT_RECEIVED: Localised = {
 };
 
 /**
- * Sent the moment an identity document arrives.
+ * A file sent before the opening questions are answered.
+ *
+ * It is stored, and nothing is done with it until consent is given, so this says
+ * only that it is safe. The question they are on follows in the same message.
+ */
+export const FILE_SAVED: Localised = {
+  en: 'I have saved your file ✅',
+  ta: 'உங்கள் கோப்பைச் சேமித்துவிட்டேன் ✅',
+  hi: 'आपकी फ़ाइल सेव कर ली है ✅',
+  te: 'మీ ఫైల్ సేవ్ చేశాను ✅',
+  ml: 'നിങ്ങളുടെ ഫയൽ സേവ് ചെയ്തു ✅',
+};
+
+/**
+ * Sent when reading an identity document takes longer than a few seconds
+ * (`TUNABLES.checkingNoteSeconds`).
  *
  * Deliberately does not say "received" — §14 forbids that until the upload has
- * been read and found complete. This says only that we are looking at it, which
- * is true, and the real acknowledgement follows once extraction finishes.
+ * been read and found complete. Most are read before this is due, and then the
+ * real acknowledgement is the only message sent.
  */
 export const CHECKING_DOCUMENT: Localised = {
   en: 'One moment — I am checking the pages.',
@@ -289,6 +304,71 @@ export const CHECKING_DOCUMENT: Localised = {
   te: 'ఒక్క నిమిషం — పేజీలు చూస్తున్నాను.',
   ml: 'ഒരു നിമിഷം — ഞാൻ പേജുകൾ നോക്കുകയാണ്.',
 };
+
+/* ─────────────────────────────────────────────────────────────────────────────
+ * Job posters (`conversation/poster.ts`)
+ *
+ * A poster is a job somebody would like, never one of their documents. None of
+ * these promises a call: staff hear about one only when the candidate asks.
+ * ───────────────────────────────────────────────────────────────────────────*/
+
+/** Somebody part way through. The question they are on follows in the same message. */
+export const JOB_POSTER_SAVED: Localised = {
+  en: 'Thank you for sending this job ✅ I have saved it with your details.',
+  ta: 'இந்த வேலையை அனுப்பியதற்கு நன்றி ✅ உங்கள் விவரங்களுடன் சேமித்துவிட்டேன்.',
+  hi: 'यह नौकरी भेजने के लिए धन्यवाद ✅ मैंने इसे आपकी जानकारी के साथ सेव कर लिया है।',
+  te: 'ఈ ఉద్యోగం పంపినందుకు ధన్యవాదాలు ✅ మీ వివరాలతో దీన్ని సేవ్ చేశాను.',
+  ml: 'ഈ ജോലി അയച്ചതിന് നന്ദി ✅ നിങ്ങളുടെ വിവരങ്ങൾക്കൊപ്പം ഇത് സേവ് ചെയ്തു.',
+};
+
+/** The same, during a registration. */
+export const JOB_POSTER_APPLY: Localised = {
+  en:
+    'Thank you for sending this job ✅ I have saved it with your details. ' +
+    'To apply, please finish your registration.',
+  ta:
+    'இந்த வேலையை அனுப்பியதற்கு நன்றி ✅ உங்கள் விவரங்களுடன் சேமித்துவிட்டேன். ' +
+    'விண்ணப்பிக்க, உங்கள் பதிவை முடிக்கவும்.',
+  hi:
+    'यह नौकरी भेजने के लिए धन्यवाद ✅ मैंने इसे आपकी जानकारी के साथ सेव कर लिया है। ' +
+    'आवेदन करने के लिए कृपया अपना रजिस्ट्रेशन पूरा करें।',
+  te:
+    'ఈ ఉద్యోగం పంపినందుకు ధన్యవాదాలు ✅ మీ వివరాలతో దీన్ని సేవ్ చేశాను. ' +
+    'దరఖాస్తు చేయడానికి, దయచేసి మీ రిజిస్ట్రేషన్ పూర్తి చేయండి.',
+  ml:
+    'ഈ ജോലി അയച്ചതിന് നന്ദി ✅ നിങ്ങളുടെ വിവരങ്ങൾക്കൊപ്പം ഇത് സേവ് ചെയ്തു. ' +
+    'അപേക്ഷിക്കാൻ, ദയവായി നിങ്ങളുടെ രജിസ്ട്രേഷൻ പൂർത്തിയാക്കുക.',
+};
+
+/** Somebody registered. Asked with `JOB_POSTER_CHOICES`. */
+export const JOB_POSTER_REGISTERED: Localised = {
+  en:
+    'Thank you for sending this job ✅ I have saved it with your application {{candidateId}}.\n' +
+    'Would you like our staff to call you about this job?',
+  ta:
+    'இந்த வேலையை அனுப்பியதற்கு நன்றி ✅ உங்கள் விண்ணப்பம் {{candidateId}} உடன் சேமித்துவிட்டேன்.\n' +
+    'இந்த வேலை பற்றி எங்கள் ஊழியர்கள் உங்களை அழைக்க வேண்டுமா?',
+  hi:
+    'यह नौकरी भेजने के लिए धन्यवाद ✅ मैंने इसे आपके आवेदन {{candidateId}} के साथ सेव कर लिया है।\n' +
+    'क्या आप चाहते हैं कि हमारा स्टाफ इस नौकरी के बारे में आपको कॉल करे?',
+  te:
+    'ఈ ఉద్యోగం పంపినందుకు ధన్యవాదాలు ✅ మీ దరఖాస్తు {{candidateId}} తో దీన్ని సేవ్ చేశాను.\n' +
+    'ఈ ఉద్యోగం గురించి మా సిబ్బంది మీకు కాల్ చేయాలా?',
+  ml:
+    'ഈ ജോലി അയച്ചതിന് നന്ദി ✅ നിങ്ങളുടെ അപേക്ഷ {{candidateId}} നൊപ്പം ഇത് സേവ് ചെയ്തു.\n' +
+    'ഈ ജോലിയെക്കുറിച്ച് ഞങ്ങളുടെ സ്റ്റാഫ് നിങ്ങളെ വിളിക്കണോ?',
+};
+
+export const JOB_POSTER_CHOICES: Choice[] = [
+  {
+    id: 'staff',
+    label: { en: 'Yes, call me', ta: 'ஆம், அழையுங்கள்', hi: 'हाँ, कॉल करें', te: 'అవును, కాల్ చేయండి', ml: 'അതെ, വിളിക്കൂ' },
+  },
+  {
+    id: 'no',
+    label: { en: 'No, thanks', ta: 'வேண்டாம், நன்றி', hi: 'नहीं, धन्यवाद', te: 'వద్దు, ధన్యవాదాలు', ml: 'വേണ്ട, നന്ദി' },
+  },
+];
 
 /** Recorded when the candidate says they do not have a document at all. */
 export const NOTED: Localised = {
@@ -398,21 +478,6 @@ export const FILE_TOO_LARGE: Localised = {
   hi: 'वह फ़ाइल बहुत बड़ी है — हम {{limit}} MB तक ही ले सकते हैं। कृपया छोटी फ़ाइल भेजें: हर पेज की फ़ोटो आमतौर पर ठीक रहती है, या पेज थोड़े-थोड़े करके भेजें।',
   te: 'ఆ ఫైల్ చాలా పెద్దది — మేము {{limit}} MB వరకు మాత్రమే తీసుకోగలం. దయచేసి చిన్న ఫైల్ పంపండి: ప్రతి పేజీ ఫోటో సాధారణంగా సరిపోతుంది, లేదా పేజీలను కొన్ని కొన్నిగా పంపండి.',
   ml: 'ആ ഫയൽ വളരെ വലുതാണ് — {{limit}} MB വരെ മാത്രമേ സ്വീകരിക്കാൻ കഴിയൂ. ദയവായി ചെറിയ ഫയൽ അയക്കുക: ഓരോ പേജിന്റെയും ഫോട്ടോ സാധാരണയായി മതിയാകും, അല്ലെങ്കിൽ പേജുകൾ കുറച്ചു വീതം അയക്കുക.',
-};
-
-/* ─────────────────────────────────────────────────────────────────────────────
- * §17 Identity comparison
- *
- * Deliberately short. §17 forbids running a mismatch investigation over
- * WhatsApp — this hands it to the documentation team and moves on.
- * ───────────────────────────────────────────────────────────────────────────*/
-
-export const IDENTITY_MISMATCH: Localised = {
-  en: 'We noticed a difference in some document details. It has been flagged for manual verification.',
-  ta: 'சில ஆவண விவரங்களில் வேறுபாடு தெரிகிறது. இது கைமுறை சரிபார்ப்புக்காக குறிக்கப்பட்டுள்ளது.',
-  hi: 'हमें कुछ दस्तावेज़ों की जानकारी में अंतर मिला है। इसे मैन्युअल सत्यापन के लिए चिह्नित किया गया है।',
-  te: 'కొన్ని డాక్యుమెంట్ వివరాల్లో తేడా గమనించాం. ఇది మాన్యువల్ వెరిఫికేషన్ కోసం గుర్తించబడింది.',
-  ml: 'ചില ഡോക്യുമെന്റ് വിവരങ്ങളിൽ വ്യത്യാസം ശ്രദ്ധിച്ചു. ഇത് മാനുവൽ പരിശോധനയ്ക്കായി അടയാളപ്പെടുത്തിയിട്ടുണ്ട്.',
 };
 
 /* ─────────────────────────────────────────────────────────────────────────────
@@ -720,33 +785,22 @@ export const TRACK_NOT_REGISTERED: Localised = {
 };
 
 /* ─────────────────────────────────────────────────────────────────────────────
- * Idle sessions
+ * Coming back
  *
- * A session left open for `TUNABLES.sessionTimeoutMinutes` is closed and the
- * candidate is told so, with the two ways out. Nothing is discarded — every
- * answer is written as it arrives — so closing a session costs the candidate
- * nothing but a tap.
- *
- * Two wordings, one choice. `SESSION_ENDED` is pushed the moment the session
- * lapses; `RESUME_PROMPT` greets someone whose next message arrives before the
- * sweep reached them, which still happens after a restart or an outage. Both
- * offer `RESUME_CHOICES`, so the reply is handled identically either way.
+ * A sitting that goes quiet is closed without a word. Whoever comes back with
+ * an answer has it taken as one; whoever comes back with "hi" gets the question
+ * they stopped at, under this line.
  * ───────────────────────────────────────────────────────────────────────────*/
 
-export const SESSION_ENDED: Localised = {
-  en:
-    'Your session has been terminated due to inactivity.\n' +
-    'Your answers are saved — would you like to continue, or start again?',
-  ta:
-    'செயல்பாடு இல்லாததால் உங்கள் அமர்வு நிறுத்தப்பட்டது.\n' +
-    'உங்கள் பதில்கள் சேமிக்கப்பட்டுள்ளன — தொடரலாமா, அல்லது முதலிலிருந்து தொடங்கலாமா?',
-  hi:
-    'निष्क्रियता के कारण आपका सेशन समाप्त कर दिया गया है।\n' +
-    'आपके जवाब सुरक्षित हैं — क्या आप आगे बढ़ना चाहेंगे, या शुरू से शुरू करना चाहेंगे?',
-    te: 'చాలా సేపు ఏమీ చేయకపోవడం వల్ల మీ సెషన్ ఆగిపోయింది.\nమీ జవాబులు సేవ్ అయ్యాయి — కొనసాగించాలా, లేదా మళ్లీ మొదటి నుండి మొదలుపెట్టాలా?',
-    ml: 'കുറേ നേരം ഒന്നും ചെയ്യാത്തതു കൊണ്ട് നിങ്ങളുടെ സെഷൻ അവസാനിപ്പിച്ചു.\nനിങ്ങളുടെ ഉത്തരങ്ങൾ സേവ് ചെയ്തിട്ടുണ്ട് — തുടരണോ, അതോ വീണ്ടും തുടങ്ങണോ?',
+export const WELCOME_BACK: Localised = {
+  en: 'Welcome back{{name}}. Let us continue from where you stopped.',
+  ta: 'மீண்டும் வரவேற்கிறோம்{{name}}. நிறுத்திய இடத்திலிருந்து தொடரலாம்.',
+  hi: 'वापस स्वागत है{{name}}। आइए वहीं से आगे बढ़ें जहाँ आप रुके थे।',
+  te: 'తిరిగి స్వాగతం{{name}}. మీరు ఆగిన చోటు నుండి కొనసాగిద్దాం.',
+  ml: 'തിരിച്ചു വന്നതിൽ സന്തോഷം{{name}}. നിർത്തിയിടത്ത് നിന്ന് തുടരാം.',
 };
 
+/** Asked before an old "start again" button is acted on, because that clears every answer. */
 export const RESUME_PROMPT: Localised = {
   en: 'Welcome back{{name}}. Your registration is saved and not finished. Would you like to continue from where you stopped?',
   ta: 'மீண்டும் வரவேற்கிறோம்{{name}}. உங்கள் பதிவு சேமிக்கப்பட்டுள்ளது, முடியவில்லை. நிறுத்திய இடத்திலிருந்து தொடரலாமா?',
@@ -755,10 +809,17 @@ export const RESUME_PROMPT: Localised = {
   ml: 'തിരിച്ചു വന്നതിൽ സന്തോഷം{{name}}. നിങ്ങളുടെ രജിസ്ട്രേഷൻ സേവ് ചെയ്തിട്ടുണ്ട്, പൂർത്തിയായിട്ടില്ല. നിർത്തിയിടത്ത് നിന്ന് തുടരണോ?',
 };
 
-export const RESUME_CHOICES: Choice[] = [
-  { id: 'continue', label: { en: 'Continue session', ta: 'தொடரவும்', hi: 'आगे बढ़ें', te: 'సెషన్ కొనసాగించు', ml: 'സെഷൻ തുടരുക' } },
-  { id: 'restart', label: { en: 'Restart session', ta: 'முதலிலிருந்து', hi: 'शुरू से', te: 'సెషన్ మళ్లీ మొదలు', ml: 'സെഷൻ പുനരാരംഭിക്കുക' } },
-];
+const CHOICE_CONTINUE: Choice = {
+  id: 'continue',
+  label: { en: 'Continue', ta: 'தொடரவும்', hi: 'आगे बढ़ें', te: 'కొనసాగించండి', ml: 'തുടരുക' },
+};
+
+const CHOICE_RESTART: Choice = {
+  id: 'restart',
+  label: { en: 'Start again', ta: 'முதலிலிருந்து', hi: 'शुरू से', te: 'మొదటి నుండి', ml: 'ആദ്യം മുതൽ തുടങ്ങാം' },
+};
+
+export const RESUME_CHOICES: Choice[] = [CHOICE_CONTINUE, CHOICE_RESTART];
 
 /** A restart asks every question again, so the message says exactly that. */
 export const RESTARTED: Localised = {
@@ -773,21 +834,22 @@ export const RESTARTED: Localised = {
  * §20 Returning candidate
  * ───────────────────────────────────────────────────────────────────────────*/
 
+/** `{{name}}` brings its own comma, so that somebody without one is not "Welcome back, .". */
 export const RETURNING: Localised = {
-  en: 'Welcome back, {{name}}. Your Application ID is {{candidateId}}. What would you like to do?',
-  ta: 'மீண்டும் வரவேற்கிறோம், {{name}}. உங்கள் விண்ணப்ப எண் {{candidateId}}. என்ன செய்ய விரும்புகிறீர்கள்?',
-  hi: 'वापस स्वागत है, {{name}}। आपकी एप्लिकेशन ID {{candidateId}} है। आप क्या करना चाहेंगे?',
-  te: 'మళ్ళీ వచ్చినందుకు స్వాగతం, {{name}}. మీ దరఖాస్తు ఐడి {{candidateId}}. మీరు ఏం చేయాలనుకుంటున్నారు?',
-  ml: 'തിരികെ വന്നതിൽ സന്തോഷം, {{name}}. നിങ്ങളുടെ അപേക്ഷ ID {{candidateId}} ആണ്. എന്താണ് ചെയ്യേണ്ടത്?',
+  en: 'Welcome back{{name}}. Your Application ID is {{candidateId}}. What would you like to do?',
+  ta: 'மீண்டும் வரவேற்கிறோம்{{name}}. உங்கள் விண்ணப்ப எண் {{candidateId}}. என்ன செய்ய விரும்புகிறீர்கள்?',
+  hi: 'वापस स्वागत है{{name}}। आपकी एप्लिकेशन ID {{candidateId}} है। आप क्या करना चाहेंगे?',
+  te: 'మళ్ళీ వచ్చినందుకు స్వాగతం{{name}}. మీ దరఖాస్తు ఐడి {{candidateId}}. మీరు ఏం చేయాలనుకుంటున్నారు?',
+  ml: 'തിരികെ വന്നതിൽ സന്തോഷം{{name}}. നിങ്ങളുടെ അപേക്ഷ ID {{candidateId}} ആണ്. എന്താണ് ചെയ്യേണ്ടത്?',
 };
 
 /** Same message for a returning candidate whose registration never completed. */
 export const RETURNING_NO_ID: Localised = {
-  en: 'Welcome back, {{name}}. What would you like to do?',
-  ta: 'மீண்டும் வரவேற்கிறோம், {{name}}. என்ன செய்ய விரும்புகிறீர்கள்?',
-  hi: 'वापस स्वागत है, {{name}}। आप क्या करना चाहेंगे?',
-  te: 'మళ్ళీ వచ్చినందుకు స్వాగతం, {{name}}. మీరు ఏం చేయాలనుకుంటున్నారు?',
-  ml: 'തിരികെ വന്നതിൽ സന്തോഷം, {{name}}. എന്താണ് ചെയ്യേണ്ടത്?',
+  en: 'Welcome back{{name}}. What would you like to do?',
+  ta: 'மீண்டும் வரவேற்கிறோம்{{name}}. என்ன செய்ய விரும்புகிறீர்கள்?',
+  hi: 'वापस स्वागत है{{name}}। आप क्या करना चाहेंगे?',
+  te: 'మళ్ళీ వచ్చినందుకు స్వాగతం{{name}}. మీరు ఏం చేయాలనుకుంటున్నారు?',
+  ml: 'തിരികെ വന്നതിൽ സന്തോഷം{{name}}. എന്താണ് ചെയ്യേണ്ടത്?',
 };
 
 /* ─────────────────────────────────────────────────────────────────────────────
@@ -860,12 +922,13 @@ export const JOBS_ANSWER: Localised = {
  * §21 Reminder
  * ───────────────────────────────────────────────────────────────────────────*/
 
+/** `{{name}}` brings its own space. */
 export const REMINDER: Localised = {
-  en: 'Hi {{name}}, your Adira job profile is incomplete. Would you like to continue from where you stopped?',
-  ta: 'வணக்கம் {{name}}, உங்கள் அதிரா வேலை விவரங்கள் முழுமையடையவில்லை. நிறுத்திய இடத்திலிருந்து தொடரலாமா?',
-  hi: 'नमस्ते {{name}}, आपकी अदिरा जॉब प्रोफ़ाइल अधूरी है। क्या आप वहीं से आगे बढ़ना चाहेंगे जहाँ रुके थे?',
-  te: 'నమస్తే {{name}}, మీ Adira ఉద్యోగ ప్రొఫైల్ పూర్తి కాలేదు. మీరు ఆపిన చోటు నుండి కంటిన్యూ చేయాలా?',
-  ml: 'ഹായ് {{name}}, നിങ്ങളുടെ Adira ജോലി പ്രൊഫൈൽ പൂർത്തിയായിട്ടില്ല. നിർത്തിയ സ്ഥലത്ത് നിന്ന് തുടരണോ?',
+  en: 'Hi{{name}}, your Adira job profile is incomplete. Would you like to continue from where you stopped?',
+  ta: 'வணக்கம்{{name}}, உங்கள் அதிரா வேலை விவரங்கள் முழுமையடையவில்லை. நிறுத்திய இடத்திலிருந்து தொடரலாமா?',
+  hi: 'नमस्ते{{name}}, आपकी अदिरा जॉब प्रोफ़ाइल अधूरी है। क्या आप वहीं से आगे बढ़ना चाहेंगे जहाँ रुके थे?',
+  te: 'నమస్తే{{name}}, మీ Adira ఉద్యోగ ప్రొఫైల్ పూర్తి కాలేదు. మీరు ఆపిన చోటు నుండి కంటిన్యూ చేయాలా?',
+  ml: 'ഹായ്{{name}}, നിങ്ങളുടെ Adira ജോലി പ്രൊഫൈൽ പൂർത്തിയായിട്ടില്ല. നിർത്തിയ സ്ഥലത്ത് നിന്ന് തുടരണോ?',
 };
 
 /**
@@ -874,9 +937,9 @@ export const REMINDER: Localised = {
  * so in words or send DELETE, both of which are understood anywhere (§23).
  */
 export const REMINDER_CHOICES: Choice[] = [
-  { id: 'continue', label: { en: 'Continue', ta: 'தொடரவும்', hi: 'आगे बढ़ें', te: 'కొనసాగించండి', ml: 'തുടരുക' } },
+  CHOICE_CONTINUE,
   { id: 'later', label: { en: 'Later', ta: 'பிறகு', hi: 'बाद में', te: 'తర్వాత', ml: 'പിന്നീട്' } },
-  { id: 'restart', label: { en: 'Start from first', ta: 'முதலிலிருந்து', hi: 'शुरू से', te: 'మొదటి నుండి', ml: 'ആദ്യം മുതൽ തുടങ്ങാം' } },
+  CHOICE_RESTART,
 ];
 
 export const REMINDER_LATER: Localised = {
@@ -1013,6 +1076,18 @@ export const OUT_OF_SCOPE: Localised = {
   hi: 'मैं इस रजिस्ट्रेशन चैट में इसका जवाब नहीं दे सकता। आइए आपका रजिस्ट्रेशन जारी रखें।',
   te: 'ఈ నమోదు చాట్‌లో దానికి సమాధానం ఇవ్వలేను. మీ నమోదును కొనసాగిద్దాం.',
   ml: 'ഈ രജിസ്ട്രേഷൻ ചാറ്റിൽ അതിന് മറുപടി നൽകാൻ കഴിയില്ല. രജിസ്ട്രേഷൻ തുടരാം.',
+};
+
+/**
+ * The same for somebody already registered. They have no registration to
+ * "continue with", so it leads the menu of things that can be done here.
+ */
+export const CANNOT_ANSWER: Localised = {
+  en: 'I cannot answer that here. You can choose one of these.',
+  ta: 'இங்கே அதற்குப் பதிலளிக்க முடியாது. இவற்றில் ஒன்றைத் தேர்ந்தெடுக்கலாம்.',
+  hi: 'मैं यहाँ इसका जवाब नहीं दे सकता। आप इनमें से कुछ चुन सकते हैं।',
+  te: 'దానికి ఇక్కడ సమాధానం ఇవ్వలేను. వీటిలో ఒకటి ఎంచుకోవచ్చు.',
+  ml: 'അതിന് ഇവിടെ മറുപടി നൽകാൻ കഴിയില്ല. ഇവയിൽ ഒന്ന് തിരഞ്ഞെടുക്കാം.',
 };
 
 /**

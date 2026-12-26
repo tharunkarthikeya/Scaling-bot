@@ -1,8 +1,8 @@
 /** Sourcing Hub inbound suppression against an isolated MongoDB. */
 import assert from 'node:assert/strict';
-import { MongoMemoryServer } from 'mongodb-memory-server';
+import { createTestMongo } from './testing/mongo.js';
 
-const mongo = await MongoMemoryServer.create();
+const mongo = await createTestMongo();
 process.env.NODE_ENV = 'test';
 process.env.MONGODB_URI = mongo.getUri();
 process.env.MONGODB_DB = 'sourcing_guard_bot';

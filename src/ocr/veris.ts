@@ -37,8 +37,11 @@ import {
 import { readFile } from '../storage/index.js';
 import { queue, withCandidateLock } from '../queue/index.js';
 import { TUNABLES } from '../conversation/rules.js';
-import { requirementFor } from '../conversation/checklist.js';
+import { aadhaarFullyRead, requirementFor } from '../conversation/checklist.js';
+import { looksLikeJobPoster } from '../conversation/poster.js';
+import { looksLikeAdvertText } from '../conversation/checklist.js';
 import {
+  acknowledgeJobPoster,
   flagIdentityMismatch,
   markSlotFromOcr,
   mergeExtractedProfile,
@@ -1241,6 +1244,101 @@ async function refileMisattributedUpload(params: {
   return target;
 }
 
+/** The slots a job poster lands in when it is sent where an ID was asked for. */
+const POSTER_SLOTS: ReadonlySet<string> = new Set(['passport', 'aadhaar', 'aadhaar_back']);
+
+/**
+ * What says a picture is an identity document, whatever else is on it. Values
+ * only: the Aadhaar endpoint's own key names carry the word.
+ */
+const ID_MARKS: RegExp[] = [
+  /P<[A-Z]{3}/,
+  /<{4}/,
+  /republic\s+of\s+india/i,
+  /passport\s+no/i,
+  /aadhaa?r|adhaar|uidai|unique\s+identification/i,
+  /आधार|ஆதார்/,
+];
+
+/** Every string the extractor read off the picture, without the names it gave them. */
+function wordsRead(outcome: OcrOutcome): string {
+  const raw = outcome.raw as { pages?: Array<{ text?: unknown }>; text?: unknown } | undefined;
+  return [
+    ...outcome.fields.map((field) => String(field.value ?? '')),
+    ...(raw?.pages ?? []).map((page) => (typeof page?.text === 'string' ? page.text : '')),
+    typeof raw?.text === 'string' ? raw.text : '',
+  ].join('\n');
+}
+
+/**
+ * Moves a photo that failed as a passport or an Aadhaar into the job posters,
+ * when it is one, and answers it.
+ *
+ * Narrow on purpose. Only a photo, only in a candidate's ID slot, only when the
+ * read was no use, never when what was read looks like an ID, and never on a
+ * read of some pages but not others. The text the extractor read is tried
+ * first; the model is asked to look at the picture only when that says nothing
+ * (`conversation/poster.ts`). Anything it cannot decide goes on to the re-ask,
+ * exactly as before.
+ *
+ * Returns true when the photo was a poster and nothing more is to be done.
+ */
+async function fileJobPoster(params: {
+  waId: string;
+  candidateId: ObjectId;
+  docType: string;
+  uploadId: ObjectId;
+  doc: DocumentUpload;
+  outcome: OcrOutcome;
+  quiet?: boolean;
+}): Promise<boolean> {
+  const { waId, candidateId, docType, uploadId, doc, outcome } = params;
+
+  if (!TUNABLES.recogniseJobPosters || !POSTER_SLOTS.has(docType)) return false;
+  if (outcome.completeness.complete || outcome.completeness.verdict === 'pages') return false;
+  if (!doc.mimeType?.startsWith('image/')) return false;
+
+  const words = wordsRead(outcome);
+  if (ID_MARKS.some((mark) => mark.test(words))) return false;
+
+  const byText = looksLikeAdvertText(words);
+  const poster =
+    byText ||
+    (TUNABLES.posterCheckWithModel && (await looksLikeJobPoster(doc.storageKey, doc.mimeType)));
+  if (!poster) return false;
+
+  const movedId = await addUpload({
+    waId,
+    candidateId,
+    docType: 'job_poster',
+    upload: {
+      mediaId: doc.mediaId,
+      storageKey: doc.storageKey,
+      mimeType: doc.mimeType,
+      byteSize: doc.byteSize,
+      sha256: doc.sha256,
+      ...(doc.wamid ? { wamid: doc.wamid } : {}),
+      originalFilename: doc.originalFilename,
+      caption: `re-filed from the ${docType} slot; it is a job poster`,
+      ocr: { status: 'skipped' },
+    },
+  });
+
+  // Out of the ID slot, which goes back to whatever it held before.
+  await markUploadRefiled(waId, docType, uploadId, 'job_poster');
+  await restoreCurrentUpload(waId, docType);
+  await resyncSlotFromUploads(candidateId, docType);
+  await markSlotFromOcr(candidateId, 'job_poster', 'ocr_done', movedId);
+
+  logger.info(
+    { waId, from: docType, uploadId: uploadId.toHexString(), byText },
+    'a photo filed as an ID is a job poster; moved',
+  );
+
+  if (!params.quiet) await acknowledgeJobPoster(candidateId, uploadId.getTimestamp());
+  return true;
+}
+
 /**
  * Files the passport a candidate attached to their CV as a passport as well.
  *
@@ -1503,6 +1601,10 @@ const readUsably = (upload: DocumentUpload): boolean =>
  *     else is outstanding — so "send it again" is said once, about the lot,
  *     and only when no page could be read.
  *
+ * An Aadhaar has one wait of its own. Its two sides are both readable and
+ * neither is the whole card, so a side that has been read waits for the photo
+ * sent with it. Speaking at once asked for the side that was still being read.
+ *
  * "Together" means inside `uploadBurstWindowMinutes` of one another and after
  * the slot was last asked for. The second half matters: a photo sent in reply
  * to "that was not clear, send it again" is a retake, and is never grouped with
@@ -1544,9 +1646,12 @@ async function settleBurst(params: {
     Math.abs(u.createdAt.getTime() - anchor.createdAt.getTime()) <= windowMs;
 
   if (isCurrent) {
-    if (params.usable) return { kind: 'speak' };
-
     const pages = uploads.filter(sentWith(self));
+
+    if (params.usable) {
+      const halfRead = docType === 'aadhaar' && !aadhaarFullyRead(candidate);
+      return halfRead && pages.some(inFlight) ? { kind: 'wait' } : { kind: 'speak' };
+    }
 
     // Newest first: of two pages that both read, the later is the likelier
     // retake of the earlier.
@@ -1570,7 +1675,10 @@ async function settleBurst(params: {
 
   const waiting = !!held.ocr?.heldAt;
 
-  if (params.usable) {
+  // The held file waits either because it could not be read, and then this one
+  // takes its place, or as one side of a card, and then it only needed this one
+  // to be read.
+  if (params.usable && !(waiting && readUsably(held))) {
     if (waiting) return { kind: 'promote', upload: self, quiet: false };
     // The held file's extraction failed and the conversation has already moved
     // on with "received, a person will check it". This page did read, so its
@@ -1669,8 +1777,9 @@ async function promoteAndSettle(params: {
 /**
  * Acts on a verdict that was being held, once no other page can change it.
  *
- * Every page sent has now been read and none of them was usable, so this is the
- * re-ask — one message about the whole burst rather than one per photo.
+ * Either every page sent has now been read and none of them was usable, and this
+ * is the re-ask — one message about the whole burst rather than one per photo —
+ * or it is one side of a card that was waiting for the other.
  */
 async function speakHeldVerdict(params: {
   waId: string;
@@ -1684,6 +1793,21 @@ async function speakHeldVerdict(params: {
 
   if (!(await uploadStillCurrent(candidateId, docType, held.uploadId))) return;
 
+  const extractor = requirementFor(docType)?.ocr;
+  if (readUsably(held) && extractor && extractor !== 'none') {
+    await settleSlotOn({
+      waId,
+      candidateId,
+      docType,
+      extractor,
+      uploadId: held.uploadId,
+      doc: held,
+      outcome: storedOutcome(held),
+      quiet: held.ocr?.backfill === true,
+    });
+    return;
+  }
+
   await markSlotFromOcr(candidateId, docType, 'incomplete');
 
   logger.info(
@@ -1693,6 +1817,29 @@ async function speakHeldVerdict(params: {
 
   if (held.ocr?.backfill === true) return;
   await resumeAfterDocument(candidateId, docType, storedOutcome(held).completeness, held.uploadId);
+}
+
+/**
+ * Keeps what one side of an Aadhaar says when the other side speaks for the slot.
+ *
+ * Front and back arrive as two photos and the second replaces the first, so the
+ * read of the first was thrown away: the card looked half read, and the candidate
+ * was asked for a side they had already sent. Its details fill gaps and replace
+ * nothing, because the file the slot holds is the newer word.
+ */
+async function keepOtherSide(
+  candidateId: ObjectId,
+  docType: string,
+  outcome: OcrOutcome,
+): Promise<void> {
+  if (docType !== 'aadhaar' || !outcome.completeness.complete) return;
+
+  const profile = (await findConversationById(candidateId))?.profile ?? {};
+  const read = profileFromIdentityDocument(docType, outcome.fields);
+  const missing = Object.fromEntries(Object.entries(read).filter(([field]) => !profile[field]));
+  if (Object.keys(missing).length) {
+    await mergeExtractedProfile(candidateId, missing, 'document', outcome.confidence);
+  }
 }
 
 /**
@@ -1900,6 +2047,10 @@ async function applySuccessfulExtraction(params: {
       quiet,
     });
 
+    // A job poster sent where an ID was asked for. Kept apart, and answered as
+    // the job it is rather than as an unreadable passport.
+    if (!movedTo && (await fileJobPoster({ waId, candidateId, docType, uploadId, doc, outcome, quiet }))) return;
+
     if (movedTo) {
       // Nothing is said. The candidate sent the right documents in the wrong
       // order for our questions, which is not a mistake they should hear about
@@ -1922,6 +2073,13 @@ async function applySuccessfulExtraction(params: {
     // verdicts speaks for the slot is `settleBurst`'s decision: normally the
     // one on the file the slot holds, except where the files are pages of one
     // document and the page that could be read is not the last one sent.
+    //
+    // Which fields of an Aadhaar have been read is recorded first, because that
+    // is what the decision about its second side rests on.
+    if (outcome.completeness.complete) {
+      await recordAadhaarCoverage(candidateId, docType, outcome.fields);
+    }
+
     const decision = await settleBurst({
       waId,
       candidateId,
@@ -1930,6 +2088,10 @@ async function applySuccessfulExtraction(params: {
       usable: outcome.completeness.complete,
       failed: false,
     });
+
+    if (decision.kind === 'drop' || decision.kind === 'wait' || decision.kind === 'release') {
+      await keepOtherSide(candidateId, docType, outcome);
+    }
 
     if (decision.kind === 'drop') {
       logger.info(
