@@ -18,6 +18,8 @@
  *   embedded-identities.pdf resume result includes passport and Aadhaar pages
  *   address-page.jpg        succeeded as a passport page with no number on it —
  *                           the back page, sent as a photo of its own
+ *   aadhaar-front.jpg       name, birth date and number, and no address
+ *   aadhaar-back.jpg        address and number, and nothing else
  *   queuefull.pdf           rejected at submission with 503
  *
  * `POST /__config {"queueFull": true}` makes every submission a 503, for the
@@ -175,6 +177,11 @@ function behaviourOf(filename: string): string {
   if (/nonindian/i.test(filename)) return 'nonindian';
   if (/embedded-identities/i.test(filename)) return 'embedded-identities';
   if (/address-page/i.test(filename)) return 'address-page';
+  if (/poster-text/i.test(filename)) return 'poster-text';
+  if (/poster/i.test(filename)) return 'poster';
+  if (/mrz-blur/i.test(filename)) return 'mrz-blur';
+  if (/aadhaar-front/i.test(filename)) return 'aadhaar-front';
+  if (/aadhaar-back/i.test(filename)) return 'aadhaar-back';
   return 'succeed';
 }
 
@@ -284,6 +291,37 @@ function advance(job: Job): void {
       warnings: [],
       processing_time_ms: 900,
     };
+  }
+  if (job.behaviour === 'poster' || job.behaviour === 'poster-text') {
+    // A job poster read as an ID: nothing an ID has. The text version is what
+    // the Aadhaar reader returns for the words printed on the picture.
+    const text =
+      job.behaviour === 'poster-text'
+        ? 'URGENT REQUIREMENT DUBAI  Mason / Helper  Salary 1500 AED  Food and accommodation free  Contact 90000 00000'
+        : undefined;
+    job.result =
+      job.mode === 'aadhaar'
+        ? { aadhaar: {}, pages: [{ page_number: 1, average_confidence: 0.9, ...(text ? { text } : {}) }] }
+        : { mrz: {}, fields: [], pages: [{ page_number: 1, average_confidence: 0.9 }] };
+  }
+  if (job.behaviour === 'mrz-blur' && job.mode === 'passport') {
+    // A passport photographed badly: the band is there, the number is not.
+    job.result = {
+      mrz: {},
+      fields: [{ label: 'mrz_line_1', value: 'P<INDKUMAR<<RAVI<<<<<<<<<<', category: 'passport', page: 1, confidence: 0.9 }],
+      pages: [{ page_number: 1, average_confidence: 0.9 }],
+    };
+  }
+  if (job.mode === 'aadhaar' && /^aadhaar-(?:front|back)$/.test(job.behaviour)) {
+    // One photo of one side. The number is printed on both of them.
+    const { aadhaar: card } = job.result as { aadhaar: Record<string, unknown> };
+    const onThisSide =
+      job.behaviour === 'aadhaar-front'
+        ? ['name', 'aadhaar_number', 'date_of_birth', 'year_of_birth', 'gender']
+        : ['aadhaar_number', 'address'];
+    for (const key of Object.keys(card)) {
+      if (!onThisSide.includes(key)) delete card[key];
+    }
   }
   if (job.behaviour === 'embedded-identities' && job.mode === 'resume') {
     (job.result as Record<string, unknown>).identity_pages =

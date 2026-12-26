@@ -19,14 +19,14 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { MongoMemoryServer } from 'mongodb-memory-server';
+import { createTestMongo } from './testing/mongo.js';
 import { ObjectId } from 'mongodb';
 
 // Never inherit a developer/production Redis URL. This suite is intentionally
 // isolated: in-memory Mongo, in-process queue, local HTTP OCR mock.
 process.env.REDIS_URL = '';
 
-const mongo = await MongoMemoryServer.create();
+const mongo = await createTestMongo();
 
 process.env.MONGODB_URI = mongo.getUri();
 process.env.MONGODB_DB = 'adira_ocr_async';

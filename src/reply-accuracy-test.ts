@@ -7,7 +7,7 @@
  *   1. A candidate with a saved, unfinished registration wrote "Hi" and was
  *      told "Sorry, I could not use that as an answer", above a summary they
  *      had not asked for. A greeting was being scored as a failed answer, and
- *      the "welcome back — continue?" offer could be skipped on a retried turn.
+ *      the "welcome back" could be skipped on a retried turn.
  *
  *   2. A candidate sent their passport as two photos — photo page, then address
  *      page. They were told "That does not answer this question", then "One
@@ -27,13 +27,13 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { MongoMemoryServer } from 'mongodb-memory-server';
+import { createTestMongo } from './testing/mongo.js';
 import type { ObjectId } from 'mongodb';
 
 // Never inherit a developer/production Redis URL, CRM or model key.
 process.env.REDIS_URL = '';
 
-const mongo = await MongoMemoryServer.create();
+const mongo = await createTestMongo();
 
 process.env.NODE_ENV = 'test';
 process.env.MONGODB_URI = mongo.getUri();
@@ -77,7 +77,9 @@ const {
   updateUpload,
 } = await import('./db/models.js');
 const { ensureStorageRoot, saveFile } = await import('./storage/index.js');
-const { getOrCreateCandidate, handleInboundMessage } = await import('./conversation/engine.js');
+const { getOrCreateCandidate, handleInboundMessage, noteSlowDocument } = await import(
+  './conversation/engine.js'
+);
 const { setModelClientForTests } = await import('./conversation/model.js');
 const { initialSlots } = await import('./conversation/checklist.js');
 const { isGreeting } = await import('./conversation/interpret.js');
@@ -168,6 +170,13 @@ async function inbound(
   const wamid = options.wamid ?? `wamid.reply${++serial}`;
   await appendTurn({ waId, direction: 'inbound', wamid, at: new Date(), ...turn } as never);
   await handleInboundMessage({ waId, wamid, phoneNumberId: options.line ?? LINE });
+  return (await outbound(waId)).slice(before);
+}
+
+/** Runs a message the bot held back, as the queue does once the wait is over. */
+async function afterTheWait(waId: string, wamid: string): Promise<Sent[]> {
+  const before = (await outbound(waId)).length;
+  await handleInboundMessage({ waId, wamid, phoneNumberId: LINE, waited: true });
   return (await outbound(waId)).slice(before);
 }
 
@@ -295,7 +304,7 @@ await check('a greeting at a typed question is not recorded as the answer', asyn
   assertNotBlamed(sent);
 });
 
-await check('"Hi" at a menu puts the menu back under a greeting', async () => {
+await check('"Hi" at "continue or start again?" goes back to the question it covers', async () => {
   scripted = { classification: 'unclear' };
   const { waId } = await seed({
     stage: 'CONFIRMATION_PENDING',
@@ -305,8 +314,23 @@ await check('"Hi" at a menu puts the menu back under a greeting', async () => {
   const sent = await inbound(waId, { type: 'text', text: 'hello' });
 
   assert.equal(sent.length, 1, leads(sent));
+  assert.ok(sent[0]!.text.startsWith('Welcome back'), sent[0]!.text);
+  assert.ok(sent[0]!.text.includes('VIGNESHWARAN'), 'the question underneath was not shown');
+  assert.equal(sent[0]!.step, 'confirm');
+  assertNotBlamed(sent);
+});
+
+await check('"Hi" at any other menu puts that menu back under a greeting', async () => {
+  const { waId } = await seed({
+    stage: 'CONFIRMATION_PENDING',
+    currentStep: 'menu:edit',
+    resumeStep: 'confirm',
+  });
+  const sent = await inbound(waId, { type: 'text', text: 'hello' });
+
+  assert.equal(sent.length, 1, leads(sent));
   assert.ok(sent[0]!.text.startsWith(copy.GREETING_CONTINUE.en), sent[0]!.text);
-  assert.equal(sent[0]!.step, 'menu:resume');
+  assert.equal(sent[0]!.step, 'menu:edit');
   assertNotBlamed(sent);
 });
 
@@ -316,17 +340,13 @@ await check('"Hi" at a menu puts the menu back under a greeting', async () => {
 
 console.log('\nmessages with nothing to read');
 
-await check('a sticker at the passport question is never "that does not answer this question"', async () => {
+await check('a sticker at the passport question is not an answer, and gets no reply', async () => {
   modelCalls = [];
   const { waId } = await seed({ currentStep: 'passport_upload', documents: passportAsked() });
 
-  // Twice, because the second miss is what used to escalate the wording.
   for (const mediaId of ['STICKER-1', 'STICKER-2']) {
     const sent = await inbound(waId, { type: 'other', rawType: 'sticker', mediaId, mimeType: 'image/webp' });
-    assert.equal(sent.length, 1, leads(sent));
-    assert.ok(sent[0]!.text.startsWith(copy.UNSUPPORTED_MESSAGE.en), sent[0]!.text);
-    assert.equal(sent[0]!.step, 'passport_upload', 'the open question was not shown again');
-    assertNotBlamed(sent);
+    assert.deepEqual(sent, [], `replied to a sticker:\n${leads(sent)}`);
   }
 
   const after = await findConversation(waId);
@@ -338,8 +358,13 @@ await check('a sticker at the passport question is never "that does not answer t
 
 await check('an unsupported message at the confirmation summary says what will work', async () => {
   const { waId } = await seed({ stage: 'CONFIRMATION_PENDING', currentStep: 'confirm' });
-  const sent = await inbound(waId, { type: 'other', rawType: 'unsupported' });
+  const wamid = 'wamid.unsupported';
 
+  // Meta sends one of these just ahead of some photos, so it is held a moment.
+  const held = await inbound(waId, { type: 'other', rawType: 'unsupported' }, { wamid });
+  assert.deepEqual(held, [], `answered before a file could follow it:\n${leads(held)}`);
+
+  const sent = await afterTheWait(waId, wamid);
   assert.equal(sent.length, 1, leads(sent));
   assert.ok(sent[0]!.text.startsWith(copy.UNSUPPORTED_MESSAGE.en), sent[0]!.text);
   assert.ok(sent[0]!.text.includes('VIGNESHWARAN'), 'the summary was not shown again');
@@ -368,19 +393,30 @@ await check('a reaction gets no reply and changes nothing', async () => {
 
 console.log('\nwords at a document question');
 
-await check('"ok sending" at the passport question is told what the step needs', async () => {
-  // The interpreter hands back a value there is nowhere to put, then fails to
-  // place the next one at all. Neither is the candidate answering wrongly.
+await check('"ok sending" at the passport question is left alone', async () => {
+  modelCalls = [];
   const { waId } = await seed({ currentStep: 'passport_upload', documents: passportAsked() });
 
+  for (const text of ['ok sending', 'wait 5 minutes', 'Ok sir 👍']) {
+    const sent = await inbound(waId, { type: 'text', text });
+    assert.deepEqual(sent, [], `"${text}" got a reply:\n${leads(sent)}`);
+  }
+  assert.equal((await findConversation(waId))?.currentStep, 'passport_upload');
+  assert.deepEqual(modelCalls, [], 'the model was asked what it meant');
+});
+
+await check('words at the passport question are told what the step needs, once', async () => {
+  // The interpreter hands back a value there is nowhere to put, or fails to
+  // place the reply at all. Neither is the candidate answering wrongly.
+  const text = 'my brother is having the passport in village';
   for (const reply of [
-    { classification: 'value', value: 'ok sending' },
-    { classification: 'unclear' },
+    { classification: 'value', value: text },
     { classification: 'unclear' },
     { classification: 'related' },
   ]) {
     scripted = reply;
-    const sent = await inbound(waId, { type: 'text', text: 'ok sending' });
+    const { waId } = await seed({ currentStep: 'passport_upload', documents: passportAsked() });
+    const sent = await inbound(waId, { type: 'text', text });
     assert.equal(sent.length, 1, leads(sent));
     assert.ok(
       sent[0]!.text.startsWith(copy.DOCUMENT_NEEDS_FILE.en),
@@ -388,6 +424,9 @@ await check('"ok sending" at the passport question is told what the step needs',
     );
     assert.equal(sent[0]!.step, 'passport_upload');
     assertNotBlamed(sent);
+
+    const more = await inbound(waId, { type: 'text', text });
+    assert.deepEqual(more, [], `said again a moment later:\n${leads(more)}`);
   }
 });
 
@@ -417,7 +456,7 @@ console.log('\nreturning after a gap');
 
 const TWO_DAYS_AGO = () => new Date(Date.now() - 2 * 86_400_000);
 
-await check('"Hi" after two days away is offered continue-or-restart', async () => {
+await check('"Hi" after two days away is welcomed back to the open question', async () => {
   const { waId } = await seed({
     stage: 'CONFIRMATION_PENDING',
     currentStep: 'confirm',
@@ -426,11 +465,11 @@ await check('"Hi" after two days away is offered continue-or-restart', async () 
   const sent = await inbound(waId, { type: 'text', text: 'Hi' });
 
   assert.equal(sent.length, 1, leads(sent));
-  assert.equal(sent[0]!.step, 'menu:resume', `not the resume offer:\n${sent[0]!.text}`);
-  assert.ok(sent[0]!.text.includes('Welcome back'), sent[0]!.text);
+  assert.ok(sent[0]!.text.startsWith('Welcome back'), sent[0]!.text);
+  assert.equal(sent[0]!.step, 'confirm', `not the open question:\n${sent[0]!.text}`);
 
   const after = await findConversation(waId);
-  assert.equal(after?.resumeStep, 'confirm');
+  assert.equal(after?.currentStep, 'confirm');
   assert.ok(after?.inboundMark?.wamid, 'the turn left no mark of what it started from');
   assert.equal(after?.inboundMark?.lineChanged, false);
 });
@@ -450,11 +489,11 @@ await check('a turn that died after its first writes makes the same decision whe
   const sent = await inbound(waId, { type: 'text', text: 'Hi' }, { wamid });
 
   assert.equal(sent.length, 1, leads(sent));
-  assert.equal(
-    sent[0]!.step,
-    'menu:resume',
-    `the retry read a returning candidate's "Hi" as an answer:\n${sent[0]!.text}`,
+  assert.ok(
+    sent[0]!.text.startsWith('Welcome back'),
+    `the retry forgot that they had been away:\n${sent[0]!.text}`,
   );
+  assert.equal(sent[0]!.step, 'confirm');
 
   // The mark still describes the message, not the retry.
   const after = await findConversation(waId);
@@ -472,7 +511,11 @@ await check('a retried turn remembers that the candidate changed number', async 
   const sent = await inbound(waId, { type: 'text', text: 'Hi' }, { wamid });
 
   assert.equal(sent.length, 1, leads(sent));
-  assert.equal(sent[0]!.step, 'menu:resume', `no continue-or-restart offer:\n${sent[0]!.text}`);
+  assert.ok(
+    sent[0]!.text.startsWith('Welcome back'),
+    `the retry forgot the change of number:\n${sent[0]!.text}`,
+  );
+  assert.equal(sent[0]!.step, 'confirm');
 });
 
 await check('the mark belongs to one message: the next one in the same sitting is an answer', async () => {
@@ -733,21 +776,21 @@ await check('a retake sent after "send it again" is not paired with the file it 
   assert.ok((await findConversation(who.waId))?.documents?.passport?.documentId?.equals(retake));
 });
 
-await check('two photos through the webhook path are acknowledged once', async () => {
+await check('two photos through the webhook path: one note, and only when reading is slow', async () => {
   const { waId } = await seed({ currentStep: 'passport_upload', documents: passportAsked() });
+  const since = Date.now();
 
   const first = await inbound(waId, { type: 'image', mediaId: 'BURST-1', mimeType: 'image/jpeg' });
   const second = await inbound(waId, { type: 'image', mediaId: 'BURST-2', mimeType: 'image/jpeg' });
-  const all = [...first, ...second];
-
-  assertNotBlamed(all);
-  assert.equal(
-    all.filter((s) => s.text.includes(copy.CHECKING_DOCUMENT.en)).length,
-    1,
-    `"One moment" was said ${all.filter((s) => s.text.includes(copy.CHECKING_DOCUMENT.en)).length} times:\n${leads(all)}`,
-  );
-  assert.deepEqual(second, [], `the second photo got its own reply:\n${leads(second)}`);
+  assert.deepEqual([...first, ...second], [], 'a photo was answered before it had been read');
   assert.equal((await findConversation(waId))?.documents?.passport?.status, 'ocr_queued');
+
+  // Still not read when each photo's note falls due.
+  await noteSlowDocument({ waId, docType: 'passport', since });
+  await noteSlowDocument({ waId, docType: 'passport', since });
+  const notes = await outbound(waId);
+  assert.equal(notes.length, 1, `expected one note:\n${leads(notes)}`);
+  assert.ok(says(notes, copy.CHECKING_DOCUMENT), leads(notes));
 });
 
 /* ------------------------------------------------------------------ */

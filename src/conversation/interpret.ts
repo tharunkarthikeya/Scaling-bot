@@ -17,6 +17,7 @@ import { logger } from '../logger.js';
 import type { Choice } from './language.js';
 import { CORE_LANGUAGES } from './language.js';
 import type { FlowStep } from './flow.js';
+import { mannersOf, mayBeAName, normalise, saysNo, saysYes, type Manner } from './courtesy.js';
 import { INTERPRETER_PROMPT, TUNABLES } from './rules.js';
 
 import { callTool, ModelUnavailableError, type ModelTool } from './model.js';
@@ -44,6 +45,10 @@ export type Interpretation =
    * as a failed one — see `isGreeting`.
    */
   | { kind: 'greeting'; raw: string }
+  /** Thanks, "ok", "wait 5 minutes", a smiley. There is nothing to reply to. */
+  | { kind: 'courtesy'; raw: string }
+  /** "?", "I don't understand", a button we cannot place: the question again, as it was. */
+  | { kind: 'nudge'; raw: string }
   /** The model could not be reached. Nobody's fault but ours — never counted. */
   | { kind: 'unavailable'; raw: string };
 
@@ -82,6 +87,9 @@ const DELETE_WORDS = /^\s*(delete|remove|डिलीट|हटाओ|நீக�
  * characters from "manager" is a request; the same two words in a sentence
  * about a previous job are further apart.
  *
+ * "Customer care" and "staff nurse" are jobs as well. The first counts only as
+ * the whole message, the second not at all.
+ *
  * The Tamil and Hindi phrases carry no `\b`, because JavaScript's `\b` is
  * ASCII-only: there is never a word boundary before a Tamil or Devanagari
  * letter, so anchoring them that way meant a candidate typing the Tamil label
@@ -90,49 +98,43 @@ const DELETE_WORDS = /^\s*(delete|remove|डिलीट|हटाओ|நீக�
  */
 const STAFF_REQUESTS: RegExp[] = [
   /\b(?:talk|speak|chat|connect|transfer|put me through|pass me|forward me)\b[^.?!\n]{0,14}\b(?:staff|someone|somebody|person|human|agent|manager|executive|representative|operator)\b/i,
-  /\b(?:need|want|get|give)\b[^.?!\n]{0,16}\b(?:staff|human|real person|customer care)\b/i,
-  /\bcustomer\s*(?:care|service|support)\b|\bhelp\s*?line\b/i,
+  /\b(?:need|want|get|give)\b[^.?!\n]{0,16}\b(?:staff(?!\s*(?:nurse|nursing|job|work|position|vacanc))|human|real person)\b/i,
+  /^(?:(?:please|pls|sir|madam|hello|hi|i|we|need|want|give|send|share|me|your|the|a|any|is|there|what|contact|call)\s+)*(?:customer\s*(?:care|service|support)|help\s?line)(?:\s+(?:number|no|contact|phone|please|pls|sir|madam|team|person|staff|executive))*\s*[.?!]*$/i,
   // "call me back" is a request. "call me at 98765" is a phone number they are
   // giving us at the contact question, and used to be read as one.
   /\b(?:call|ring|phone)\s+me\b(?!\s*(?:at|on|as)\b)/i,
   /ஊழிய|ஆள்\s*கிட்ட|நபரிடம்|மனிதர்|स्टाफ|इंसान|किसी\s*व्यक्ति|बात\s*कर/,
 ];
 
+/** Longer than anybody asks for a person in. A pasted job advert is longer still. */
+const LONGEST_STAFF_REQUEST = 160;
+
 /** Whether a typed message is asking to be put through to a person. */
 export function asksForStaff(text: string): boolean {
-  return STAFF_REQUESTS.some((p) => p.test(text));
+  const asked = text.trim();
+  return asked.length <= LONGEST_STAFF_REQUEST && STAFF_REQUESTS.some((p) => p.test(asked));
 }
 
-function normalise(text: string): string {
-  return text
-    .toLowerCase()
-    .normalize('NFKD')
-    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
+/**
+ * The option a bare "yes" picks, where the question has one.
+ *
+ * "Yes, correct" under the summary, "Continue" on a reminder and "Done" on a
+ * list of several are yeses as well. Only `yes` itself used to count, so "yes"
+ * typed at the summary was told it did not answer the question.
+ */
+function yesOption(choices: Choice[]): string | undefined {
+  return ['yes', 'correct', 'continue', '__done'].find((id) => choices.some((c) => c.id === id));
 }
 
-/** Yes/no in the five supported languages plus the romanisations candidates actually type. */
-const AFFIRMATIVE = new Set(
-  [
-    'y', 'ya', 'yaa', 'yes', 'yeah', 'yep', 'yup', 'ok', 'okay', 'k', 'sure', 'correct', 'right',
-    'done', 'yes sir', 'yes madam', 'ok sir',
-    'ஆம்', 'ஆமா', 'சரி', 'ஓகே', 'aam', 'aama', 'aamaa', 'aamam', 'sari', 'seri',
-    'हाँ', 'हां', 'जी', 'हाँ जी', 'ठीक', 'haan', 'haa', 'ha', 'han', 'ji', 'haan ji', 'thik', 'theek',
-    'అవును', 'సరే', 'avunu', 'sare',
-    'അതെ', 'ശരി', 'athe', 'shari',
-  ].map(normalise),
-);
-
-const NEGATIVE = new Set(
-  [
-    'n', 'no', 'nope', 'nah', 'no sir',
-    'illai', 'illa', 'இல்லை', 'வேண்டாம்', 'vendam', 'venda',
-    'नहीं', 'ना', 'nahi', 'nahin',
-    'కాదు', 'లేదు', 'kaadu', 'ledu',
-    'അല്ല', 'ഇല്ല', 'alla',
-  ].map(normalise),
-);
+/** The same for a bare "no": something to correct, or not now. */
+function noOption(choices: Choice[]): string | undefined {
+  const offered = (id: string): boolean => choices.some((c) => c.id === id);
+  if (offered('no')) return 'no';
+  if (offered('delete_no')) return 'delete_no';
+  if (offered('correct') && offered('edit')) return 'edit';
+  if (offered('continue') && offered('later')) return 'later';
+  return undefined;
+}
 
 /**
  * The offered option a free-text value plainly names, if any.
@@ -159,49 +161,10 @@ export function optionNamedBy(value: string, choices: Choice[]): string | undefi
     }
   }
 
-  if (choices.some((c) => c.id === 'yes') && AFFIRMATIVE.has(key)) return 'yes';
-  if (choices.some((c) => c.id === 'no') && NEGATIVE.has(key)) return 'no';
+  if (saysYes(value)) return yesOption(choices);
+  if (saysNo(value)) return noOption(choices);
   return undefined;
 }
-
-/**
- * Greetings, in the languages and spellings candidates actually send them.
- *
- * Passed through `normalise` like the yes/no sets, so capitals, punctuation and
- * an emoji tacked on the end do not matter. Latin greetings with letters held
- * down ("hiii", "hellooo") are caught by `STRETCHED_GREETING` instead of being
- * listed one by one.
- *
- * Kept to words that are only ever a greeting. "GM" is a job title and "Salam"
- * is a name, and both are things the flow asks for.
- */
-const GREETINGS = new Set(
-  [
-    'hi', 'hello', 'helo', 'hlo', 'hllo', 'hey', 'heya', 'hie', 'hi there', 'hello there',
-    'good morning', 'good afternoon', 'good evening', 'good night', 'gud morning',
-    'gud mrng', 'good mrng',
-    'vanakkam', 'vanakam', 'vanakkam sir', 'namaste', 'namasthe', 'namaskar',
-    'namaskaram', 'namaskara', 'assalamu alaikum', 'assalamualaikum',
-    'வணக்கம்', 'ஹாய்', 'ஹலோ', 'ஹெலோ',
-    'नमस्ते', 'नमस्कार', 'हाय', 'हेलो', 'हैलो', 'हेल्लो',
-    'నమస్కారం', 'నమస్తే', 'హాయ్', 'హలో', 'హెలో',
-    'നമസ്കാരം', 'നമസ്തേ', 'ഹായ്', 'ഹലോ', 'ഹെലോ',
-  ].map(normalise),
-);
-
-/** "hii", "hellooo", "heyy" — a Latin greeting with its letters held down. */
-const STRETCHED_GREETING = /^(?:h+i+|h+e+l+l*o+|h+l+o+|h+e+y+)$/;
-
-/**
- * "Hai" — how "Hi" is very often typed in South India, and also the Hindi for
- * "there is". Read as a greeting only where the question could not be answered
- * with a yes, so "passport hai?" → "hai" is still left for the model to read.
- */
-const HAI = /^h+a+i+$/;
-
-/** Who the greeting was addressed to, which changes nothing about what it is. */
-const GREETING_ADDRESSEE =
-  /\s+(?:sir|madam|mam|maam|ma am|bro|brother|anna|akka|ji|team|dear|friend|all|there)$/;
 
 /**
  * Whether a message is a greeting and nothing else.
@@ -217,15 +180,69 @@ const GREETING_ADDRESSEE =
  * that starts politely, and it goes to the interpreter like any other.
  */
 export function isGreeting(text: string, options: { allowHai?: boolean } = {}): boolean {
-  let spoken = normalise(text);
-  if (!spoken || spoken.length > 40) return false;
+  const found = mannersOf(text);
+  if (!found) return false;
+  if (found.has('hai') && !options.allowHai) return false;
+  return (
+    (found.has('greeting') || found.has('hai')) &&
+    [...found].every((manner) => ['greeting', 'hai', 'address', 'filler'].includes(manner))
+  );
+}
 
-  // "hello sir", "hi madam ji".
-  for (let i = 0; i < 2; i++) spoken = spoken.replace(GREETING_ADDRESSEE, '');
+/**
+ * Questions where a typed "ok" or "yes" may be the whole answer and only the
+ * model can tell: the ones written at runtime, and the one that deletes a
+ * profile.
+ */
+const ASKED_IN_WORDS = /^(?:trade|trade_extra|job_question):|^menu:delete$/;
 
-  if (GREETINGS.has(spoken)) return true;
-  if (STRETCHED_GREETING.test(spoken)) return true;
-  return options.allowHai === true && HAI.test(spoken);
+/** Questions whose answer is a name. */
+const ASKS_A_NAME = new Set(['full_name', 'b2b_name']);
+
+/**
+ * What a message made only of manners means at this question.
+ *
+ * Undefined leaves it to the model, which is right wherever the same word could
+ * be an answer.
+ */
+function readManners(
+  found: ReadonlySet<Manner>,
+  step: FlowStep,
+  choices: Choice[],
+  raw: string,
+): Interpretation | undefined {
+  const yes = yesOption(choices);
+
+  if (found.has('no')) {
+    const no = saysNo(raw) ? noOption(choices) : undefined;
+    return no ? { kind: 'matched', ids: [no], raw } : undefined;
+  }
+  if (found.has('lost')) return { kind: 'nudge', raw };
+
+  if (found.has('yes') || found.has('ok')) {
+    if (yes && saysYes(raw)) return { kind: 'matched', ids: [yes], raw };
+    if (yes && found.has('yes')) return undefined;
+    if (ASKED_IN_WORDS.test(step.id)) return undefined;
+    // "Yes" to a list without a yes on it ("yes, I have a CV") means one of the rows.
+    if (found.has('yes') && visible(choices).length) return undefined;
+    return { kind: 'courtesy', raw };
+  }
+
+  if (found.has('nod')) {
+    if (ASKED_IN_WORDS.test(step.id)) return undefined;
+    if (!yes) return { kind: 'courtesy', raw };
+    // Consent is recorded, so it needs a word or a tap rather than a thumbs-up.
+    return step.id === 'consent' ? { kind: 'nudge', raw } : { kind: 'matched', ids: [yes], raw };
+  }
+
+  // "Hai" is "yes, there is" in Hindi, so it is only hello where the question
+  // has no yes to give.
+  if (found.has('hai') && yes) return undefined;
+  if (found.has('greeting') || found.has('hai')) return { kind: 'greeting', raw };
+  if (found.has('thanks') || found.has('bye') || found.has('wait')) return { kind: 'courtesy', raw };
+
+  // "Sir" and nothing else: they want our attention, as much as "hi" does.
+  return { kind: 'greeting', raw };
 }
 
 /**
@@ -241,6 +258,9 @@ export function detectGlobalCommand(
 ): 'update' | 'delete' | 'staff' | undefined {
   if (replyId === 'update') return 'update';
   if (replyId === 'delete') return 'delete';
+  // A tap carries its title as text. "Talk to staff", tapped in the menu that
+  // offers it, read as somebody asking for staff and opened the same menu again.
+  if (replyId) return undefined;
 
   const raw = (text ?? '').trim();
   if (!raw) return undefined;
@@ -267,7 +287,7 @@ function visible(choices: Choice[]): Choice[] {
  * Resolves a reply without calling the model, when that is possible with
  * certainty. Returns undefined when it is not.
  */
-function resolveLocally(params: InterpretParams): Interpretation | undefined {
+export function resolveLocally(params: InterpretParams): Interpretation | undefined {
   const { step, choices, text, replyId } = params;
   const raw = text.trim();
 
@@ -281,32 +301,36 @@ function resolveLocally(params: InterpretParams): Interpretation | undefined {
     if (replyId === 'staff') return { kind: 'staff', reason: 'stale Talk to staff option' };
   }
 
-  if (!raw) return undefined;
+  if (!raw) return replyId ? { kind: 'nudge', raw } : undefined;
 
-  if (UPDATE_WORDS.test(raw)) return { kind: 'command', command: 'update', raw };
-  if (DELETE_WORDS.test(raw)) return { kind: 'command', command: 'delete', raw };
-  if (asksForStaff(raw)) return { kind: 'staff', reason: 'asked for a person' };
-
-  // A greeting is a greeting whatever question is open, including one that
-  // takes typed text — "Hi" at the name question is not somebody called Hi.
-  // "Hai" is the exception: it is "yes, there is" in Hindi, so it is only taken
-  // as hello where the question has no yes to give.
-  const offersYes = choices.some((c) => c.id === 'yes');
-  if (isGreeting(raw, { allowHai: !offersYes })) return { kind: 'greeting', raw };
-
-  if (!choices.length) return undefined;
+  // Typed words only. The title of a button is ours, and "Delete" on one of them
+  // is not somebody asking to have their profile deleted.
+  if (!replyId) {
+    if (UPDATE_WORDS.test(raw)) return { kind: 'command', command: 'update', raw };
+    if (DELETE_WORDS.test(raw)) return { kind: 'command', command: 'delete', raw };
+    if (asksForStaff(raw)) {
+      // With the staff row on screen, asking for staff in words picks it.
+      return choices.some((c) => c.id === 'staff')
+        ? { kind: 'matched', ids: ['staff'], raw }
+        : { kind: 'staff', reason: 'asked for a person' };
+    }
+  }
 
   const normalised = normalise(raw);
 
   // An exact match against an offered label, in any of the three languages —
   // candidates on older clients retype the option rather than tapping it.
-  for (const choice of choices) {
+  for (const choice of normalised ? choices : []) {
     for (const lang of CORE_LANGUAGES) {
       if (normalise(choice.label[lang]) === normalised) {
         return { kind: 'matched', ids: [choice.id], raw };
       }
     }
   }
+
+  // A button that matches nothing on offer. Its title is our own words, not
+  // theirs, so the model has nothing to read in it.
+  if (replyId) return { kind: 'nudge', raw };
 
   // "2" means the second option shown — and *shown* is the load-bearing word.
   // The list handed to this includes answers that were never rendered: the
@@ -319,13 +343,11 @@ function resolveLocally(params: InterpretParams): Interpretation | undefined {
     return { kind: 'matched', ids: [shown[asIndex - 1]!.id], raw };
   }
 
-  // A bare yes or no, where the step offers one.
-  const yesChoice = choices.find((c) => c.id === 'yes');
-  const noChoice = choices.find((c) => c.id === 'no');
-  if (yesChoice && AFFIRMATIVE.has(normalised)) return { kind: 'matched', ids: [yesChoice.id], raw };
-  if (noChoice && NEGATIVE.has(normalised)) return { kind: 'matched', ids: [noChoice.id], raw };
-
-  return undefined;
+  // A yes, a no, hello, thanks, a smiley. Recognised whatever question is open:
+  // "Hi" at the name question is not somebody called Hi.
+  const manners = mannersOf(raw);
+  if (!manners || (ASKS_A_NAME.has(step.id) && mayBeAName(raw))) return undefined;
+  return readManners(manners, step, choices, raw);
 }
 
 /* ─────────────────────────────────────────────────────────────────────────────

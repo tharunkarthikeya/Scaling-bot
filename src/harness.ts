@@ -17,10 +17,10 @@
 import crypto from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
-import { MongoMemoryServer } from 'mongodb-memory-server';
+import { createTestMongo } from './testing/mongo.js';
 import type { CandidateDoc } from './db/models.js';
 
-const mongo = await MongoMemoryServer.create();
+const mongo = await createTestMongo();
 
 // Set before importing config — dotenv does not overwrite variables that are
 // already present, so these win over .env.
@@ -932,7 +932,7 @@ let occupationOk = false;
 }
 
 /* ------------------------------------------------------------------ */
-/* The five-minute idle session                                        */
+/* The idle session                                                    */
 /* ------------------------------------------------------------------ */
 
 heading('Idle session and starting over');
@@ -954,8 +954,8 @@ let idleOk = false;
   const midway = await candidates().findOne({ waId: IDLE_WA_ID });
   const stepBefore = midway?.currentStep;
 
-  // Backdated rather than waited out — the timeout is five minutes and the point
-  // is to test the rule, not the clock.
+  // Backdated rather than waited out: the point is to test the rule, not the
+  // clock.
   const longAgo = new Date(Date.now() - (TUNABLES.sessionTimeoutMinutes + 5) * 60_000);
   await candidates().updateOne({ waId: IDLE_WA_ID }, { $set: { lastInboundAt: longAgo } });
 
@@ -965,93 +965,55 @@ let idleOk = false;
   const sweepOk = closed >= 1 && marked?.sessionEndedAt instanceof Date;
   console.log(`  ${sweepOk ? green('ok') : red('FAIL')}  the sweep closes an idle session`);
 
-  {
-    // The candidate is told the moment it lapses, rather than on their next
-    // message — someone who stopped mid-registration is exactly the person who
-    // will not come back on their own.
-    const said = await lastOutbound(IDLE_WA_ID);
-    const told =
-      (await outboundCount(IDLE_WA_ID)) > outboundBeforeSweep &&
-      /terminated due to inactivity|நிறுத்தப்பட்டது|समाप्त कर दिया गया/.test(said);
-    console.log(`  ${told ? green('ok') : red('FAIL')}  the sweep tells the candidate it ended`);
-    console.log(dim(`       ${said.split('\n')[0]}`));
+  // Nothing is sent: the question is still on their screen, and their place in
+  // it is kept.
+  const silent = (await outboundCount(IDLE_WA_ID)) === outboundBeforeSweep;
+  console.log(`  ${silent ? green('ok') : red('FAIL')}  and says nothing about it`);
 
-    // ...and the resume menu is left open, so their reply answers it.
-    const menuOpen = marked?.currentStep === 'menu:resume';
-    console.log(`  ${menuOpen ? green('ok') : red('FAIL')}  continue-or-restart is the open question`);
-    idleOk = sweepOk && told && menuOpen;
-  }
+  const savedOk =
+    stepBefore !== undefined &&
+    marked?.currentStep === stepBefore &&
+    Object.keys(marked?.profile ?? {}).length > 0;
+  console.log(`  ${savedOk ? green('ok') : red('FAIL')}  their place and their answers are kept`);
+  idleOk = sweepOk && silent && savedOk;
 
-  // Nothing was lost by closing it — every answer is written as it arrives, so
-  // what they had told us is still on the record behind the menu. Asserted on
-  // the profile rather than on `currentStep`, which now holds the open menu.
-  const savedOk = stepBefore !== undefined && Object.keys(marked?.profile ?? {}).length > 0;
-  console.log(`  ${savedOk ? green('ok') : red('FAIL')}  the answers already given are kept`);
-  idleOk = idleOk && savedOk;
-
-  // ── Continue: back to the exact question the prompt interrupted ──────────
+  // ── Back again: "hi" gets the question they stopped at ───────────────────
   {
     const before = await outboundCount(IDLE_WA_ID);
-    await postWebhook(tapMessage('continue', 'Continue session', IDLE_WA_ID), IDLE_WA_ID);
+    await postWebhook(textMessage('hi', IDLE_WA_ID), IDLE_WA_ID);
     await waitForReply(before, IDLE_WA_ID);
 
     const fresh = await candidates().findOne({ waId: IDLE_WA_ID });
-    const resumed =
-      fresh?.sessionEndedAt == null &&
-      fresh?.currentStep === stepBefore &&
-      fresh?.resumeStep == null;
-    console.log(
-      `  ${resumed ? green('ok') : red('FAIL')}  "continue" resumes the interrupted question`,
-    );
+    const resumed = fresh?.sessionEndedAt == null && fresh?.currentStep === stepBefore;
+    console.log(`  ${resumed ? green('ok') : red('FAIL')}  "hi" goes back to that question`);
     console.log(dim(`       stopped at ${stepBefore}, resumed at ${fresh?.currentStep}`));
     idleOk = idleOk && resumed;
   }
 
-  // Answer it, so the restart below has something it must not throw away.
   {
     const before = await outboundCount(IDLE_WA_ID);
     await postWebhook(tapMessage('en', 'English', IDLE_WA_ID), IDLE_WA_ID);
     await waitForReply(before, IDLE_WA_ID);
   }
 
-  const answered = await candidates().findOne({ waId: IDLE_WA_ID });
-  const fieldsBefore = Object.keys(answered?.profile ?? {}).length;
-
-  // ── Restart: the flow from the top, the record untouched ─────────────────
+  // ── Restart: typed, confirmed, and the flow from the top ─────────────────
   {
-    // Lapse it a second time so the same prompt is on screen.
-    await candidates().updateOne({ waId: IDLE_WA_ID }, { $set: { lastInboundAt: longAgo } });
-    await endIdleSessions();
-
     const before = await outboundCount(IDLE_WA_ID);
-    await postWebhook(tapMessage('restart', 'Restart session', IDLE_WA_ID), IDLE_WA_ID);
+    await postWebhook(textMessage('restart', IDLE_WA_ID), IDLE_WA_ID);
     await waitForReply(before, IDLE_WA_ID);
+    const asked = await candidates().findOne({ waId: IDLE_WA_ID });
+    const offered = asked?.currentStep === 'menu:resume' && asked.languageChosen === true;
+    console.log(`  ${offered ? green('ok') : red('FAIL')}  "restart" is confirmed first`);
+
+    const beforeTap = await outboundCount(IDLE_WA_ID);
+    await postWebhook(tapMessage('restart', 'Start again', IDLE_WA_ID), IDLE_WA_ID);
+    await waitForReply(beforeTap, IDLE_WA_ID);
 
     const fresh = await candidates().findOne({ waId: IDLE_WA_ID });
-    const fieldsAfter = Object.keys(fresh?.profile ?? {}).length;
-
-    // Nothing deleted. This is the change: a restart used to empty `profile`,
-    // so tapping "start again" over one mistyped answer cost the candidate all
-    // of them. DELETE is what withdraws answers, and it asks first (§23).
-    const kept = fieldsAfter >= fieldsBefore && fieldsBefore > 0;
-    console.log(`  ${kept ? green('ok') : red('FAIL')}  "restart" keeps every stored answer`);
-    console.log(dim(`       ${fieldsBefore} fields before, ${fieldsAfter} after`));
-
-    // And the position is reset: the session is open again and the bot is
-    // asking something, having walked the flow from the first step.
-    const rewound = fresh?.sessionEndedAt == null && !!fresh?.currentStep;
-    console.log(`  ${rewound ? green('ok') : red('FAIL')}  and re-walks the flow from the top`);
-
-    // Skipping what it already knows, which is the other half of the promise.
-    const language = stepById('language')!;
-    const reAsked = fresh?.currentStep === 'language' && !language.satisfied(fresh);
-    console.log(
-      `  ${!reAsked ? green('ok') : red('FAIL')}  without re-asking an answered question (§1)`,
-    );
-    console.log(
-      dim(`       stage=${fresh?.stage} step=${fresh?.currentStep} fields=${fieldsAfter}`),
-    );
-    idleOk = idleOk && kept && rewound && !reAsked;
+    const rewound = fresh?.currentStep === 'language' && !fresh.languageChosen;
+    console.log(`  ${rewound ? green('ok') : red('FAIL')}  and then asks from the first question`);
+    console.log(dim(`       stage=${fresh?.stage} step=${fresh?.currentStep}`));
+    idleOk = idleOk && offered && rewound;
   }
 }
 

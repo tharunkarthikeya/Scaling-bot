@@ -87,6 +87,63 @@ export function normaliseDate(input: string | undefined): string | undefined {
   return undefined;
 }
 
+/** Between the parts of a typed date: "25/05 /1994", "25 . 05 . 1994", "25 05 1994". */
+const GAP = String.raw`[\s\/\-.,:]`;
+const MONTH = `(${Object.keys(MONTHS).join('|')})[a-z]*`;
+
+/** The ways people type a date of birth. Each is tried anywhere in the message. */
+const TYPED_DATES: Array<{ pattern: RegExp; order: Array<'d' | 'm' | 'y'> }> = [
+  { pattern: new RegExp(`(?<!\\d)(\\d{1,2})${GAP}+(\\d{1,2})${GAP}+(\\d{4})(?!\\d)`), order: ['d', 'm', 'y'] },
+  { pattern: new RegExp(`(?<!\\d)(\\d{4})${GAP}+(\\d{1,2})${GAP}+(\\d{1,2})(?!\\d)`), order: ['y', 'm', 'd'] },
+  { pattern: /(?<!\d)(\d{2})(\d{2})(\d{4})(?!\d)/, order: ['d', 'm', 'y'] },
+  {
+    pattern: new RegExp(`(?<!\\d)(\\d{1,2})(?:st|nd|rd|th)?(?:\\s+of)?${GAP}*${MONTH}${GAP}*(\\d{4})(?!\\d)`, 'i'),
+    order: ['d', 'm', 'y'],
+  },
+  {
+    pattern: new RegExp(`(?<![a-z])${MONTH}${GAP}*(\\d{1,2})(?:st|nd|rd|th)?${GAP}+(\\d{4})(?!\\d)`, 'i'),
+    order: ['m', 'd', 'y'],
+  },
+  // Two digits for the year, and then only as the whole message.
+  { pattern: new RegExp(`^\\D*(\\d{1,2})${GAP}+(\\d{1,2})${GAP}+(\\d{2})\\D*$`), order: ['d', 'm', 'y'] },
+];
+
+/** The date in ISO form, when the calendar has it and it lies in somebody's lifetime. */
+function pastDate(year: number, month: number, day: number): string | undefined {
+  const date = new Date(Date.UTC(year, month - 1, day));
+  const real = date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
+  if (!real || year <= 1900 || date.getTime() >= Date.now()) return undefined;
+  return `${year}-${pad(month)}-${pad(day)}`;
+}
+
+/**
+ * A date of birth as it is typed in a chat.
+ *
+ * `normaliseDate` reads a date printed on a document and expects nothing around
+ * it. In a reply the separators wander, or are missing, and the date comes with
+ * words or a phone number: "25051994", "25/05 /1994", "DOB 25.05.1994".
+ */
+export function dateFromReply(input: string | undefined): string | undefined {
+  const text = input?.normalize('NFKC').trim();
+  if (!text) return undefined;
+
+  const [y, m, d] = normaliseDate(text)?.split('-').map(Number) ?? [];
+  const whole = y && m && d ? pastDate(y, m, d) : undefined;
+  if (whole) return whole;
+
+  for (const { pattern, order } of TYPED_DATES) {
+    const found = pattern.exec(text);
+    if (!found) continue;
+
+    const part = (name: 'd' | 'm' | 'y'): string => found[order.indexOf(name) + 1]!;
+    const month = Number(part('m')) || MONTHS[part('m').toLowerCase()] || 0;
+    const date = pastDate(fullYear(Number(part('y'))), month, Number(part('d')));
+    if (date) return date;
+  }
+
+  return undefined;
+}
+
 const pad = (n: number | string): string => String(n).padStart(2, '0');
 
 function fullYear(year: number): number {

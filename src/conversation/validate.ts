@@ -153,7 +153,6 @@ export function validateCopy(): void {
   checkMessage('completion', copy.COMPLETED);
   checkMessage('nationality not supported', copy.NATIONALITY_NOT_SUPPORTED);
   checkMessage('consent declined', copy.CONSENT_DECLINED);
-  checkMessage('identity mismatch', copy.IDENTITY_MISMATCH);
   // Carries a number and a two-clause instruction in five scripts; the one
   // most likely to outgrow a bubble if it is ever reworded.
   checkMessage('file too large', copy.FILE_TOO_LARGE);
@@ -192,7 +191,18 @@ export function validateCopy(): void {
   // Leads that ride on the same message as the question they introduce.
   checkInteractive('greeting at an open question', copy.GREETING_CONTINUE);
   checkInteractive('typed reply to a settled question', copy.CONTINUE_BELOW);
+  checkInteractive('back after a quiet spell', copy.WELCOME_BACK);
+  checkInteractive('question a registered candidate asks', copy.CANNOT_ANSWER);
+  checkInteractive('file before the opening questions', copy.FILE_SAVED);
   checkInteractive('message of a kind the bot cannot read', copy.UNSUPPORTED_MESSAGE);
+  checkInteractive('voice note that could not be read', copy.VOICE_NOT_UNDERSTOOD);
+  checkInteractive('reply that could not be used', copy.UNCLEAR);
+  checkInteractive('question with no approved answer', copy.OUT_OF_SCOPE);
+  checkInteractive('cv received', copy.CV_RECEIVED);
+  checkInteractive('passport received', copy.PASSPORT_RECEIVED);
+  checkInteractive('aadhaar received', copy.AADHAAR_RECEIVED);
+  checkInteractive('document received', copy.DOCUMENT_RECEIVED);
+  checkInteractive('document promised for later', copy.WILL_WAIT);
   checkInteractive('words where a document was asked for', copy.DOCUMENT_NEEDS_FILE);
   checkInteractive('"Other" menu prompt', copy.OTHER_PROMPT);
 }

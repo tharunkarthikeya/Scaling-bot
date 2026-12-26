@@ -557,7 +557,7 @@ const YES_NO: Choice[] = [
  * answer. They exist so a candidate who says it in their own words is understood
  * the first time, rather than being asked again.
  */
-const DOCUMENT_FALLBACKS: Choice[] = [
+export const DOCUMENT_FALLBACKS: Choice[] = [
   {
     id: 'later',
     label: { en: 'I will send it later', ta: 'பிறகு அனுப்புகிறேன்', hi: 'बाद में भेजूँगा', te: 'నేను దీన్ని తర్వాత పంపిస్తాను', ml: 'ഞാൻ അത് പിന്നീട് അയക്കാം' },
@@ -941,7 +941,10 @@ const PERSONAL_STEPS: FlowStep[] = [
     // Stored split because matching filters on state and country, not on a
     // free-text blob (§6).
     fields: ['city', 'district', 'state', 'country'],
-    satisfied: (c) => has(p(c).currentCity) || has(p(c).currentState),
+    // A district alone counts. Somebody who wrote only that was asked the same
+    // question again as if they had not answered.
+    satisfied: (c) =>
+      has(p(c).currentCity) || has(p(c).currentDistrict) || has(p(c).currentState),
     apply: (a) => ({
       currentCity: a.fields?.city,
       currentDistrict: a.fields?.district,
@@ -2405,7 +2408,10 @@ export function nextStep(c: CandidateDoc): FlowStep | undefined {
     const step = stepById(id);
     if (step && (!step.when || step.when(c)) && !step.satisfied(c)) return step;
   }
-  if ((c.editQueue ?? []).length) return CONFIRM_STEP;
+  // A queue with nothing left to ask goes back to the summary, but only where
+  // there is still a summary to confirm. A registered candidate has none: "Yes,
+  // correct" was sent back to them after every update, and tapping it did nothing.
+  if ((c.editQueue ?? []).length && !CONFIRM_STEP.satisfied(c)) return CONFIRM_STEP;
 
   // A business contact is walked through their own four questions and none of
   // registration's, and a candidate is walked through the list belonging to the

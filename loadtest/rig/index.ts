@@ -92,8 +92,8 @@ if (MONGO_MODE !== 'memory') {
 }
 
 if (mongoKind === 'memory') {
-  const { MongoMemoryServer } = await import('mongodb-memory-server');
-  const server = await MongoMemoryServer.create();
+  const { createTestMongo } = await import('../../src/testing/mongo.js');
+  const server = await createTestMongo();
   memoryServer = server;
   MONGO_URI = server.getUri();
 }

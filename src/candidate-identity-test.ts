@@ -3,7 +3,7 @@
  * No environment value from .env is used and no network service is contacted.
  */
 import assert from 'node:assert/strict';
-import { MongoMemoryServer } from 'mongodb-memory-server';
+import { createTestMongo } from './testing/mongo.js';
 import { MongoClient, type Collection, type Document } from 'mongodb';
 import {
   resolveAtsCandidate,
@@ -12,7 +12,7 @@ import {
 } from './ats/identity.js';
 import { normalizeAadhaarNumber, normalizeContactNumber, normalizePassportNumber } from './identity.js';
 
-const mongo = await MongoMemoryServer.create();
+const mongo = await createTestMongo();
 const client = new MongoClient(mongo.getUri());
 await client.connect();
 const candidates = client.db('candidate_identity_test').collection('candidates');

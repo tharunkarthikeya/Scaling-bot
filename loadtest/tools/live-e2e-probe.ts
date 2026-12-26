@@ -28,10 +28,10 @@ if (!HOST) {
 import { installFetchGuard } from '../rig/guard.js';
 const guard = installFetchGuard({ onOutbound: () => undefined });
 
-import { MongoMemoryServer } from 'mongodb-memory-server';
+import { createTestMongo } from '../../src/testing/mongo.js';
 import { ObjectId } from 'mongodb';
 
-const mongo = await MongoMemoryServer.create();
+const mongo = await createTestMongo();
 
 /* Local-only wiring. VERIS_OCR_BASE_URL is deliberately NOT set here — it comes
  * from .env, which is the production endpoint this test is about. */

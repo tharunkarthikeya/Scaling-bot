@@ -41,7 +41,7 @@
 import crypto from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
-import { MongoMemoryServer } from 'mongodb-memory-server';
+import { createTestMongo } from './testing/mongo.js';
 import type { CandidateDoc } from './db/models.js';
 
 const GREEN = '\x1b[32m';
@@ -71,7 +71,7 @@ function heading(text: string): void {
  * *not* overridden — the point is to talk to the one that is running.
  * ──────────────────────────────────────────────────────────────────────────*/
 
-const mongo = await MongoMemoryServer.create();
+const mongo = await createTestMongo();
 
 process.env.MONGODB_URI = mongo.getUri();
 process.env.MONGODB_DB = 'adira_e2e_crm';

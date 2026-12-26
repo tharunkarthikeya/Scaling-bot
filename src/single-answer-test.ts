@@ -3,9 +3,9 @@
  * that same message inert, even though WhatsApp leaves old buttons visible.
  */
 import assert from 'node:assert/strict';
-import { MongoMemoryServer } from 'mongodb-memory-server';
+import { createTestMongo } from './testing/mongo.js';
 
-const mongo = await MongoMemoryServer.create();
+const mongo = await createTestMongo();
 process.env.NODE_ENV = 'test';
 process.env.MONGODB_URI = mongo.getUri();
 process.env.MONGODB_DB = 'single_answer_test';
@@ -121,8 +121,8 @@ assert.equal(
 
 // Moving between agency numbers keeps one candidate and one set of answers,
 // but the first message in the new chat must not be consumed by the question
-// that was open in the old chat. The new line offers an explicit resume choice
-// and becomes the sending identity before that choice is sent.
+// that was open in the old chat. The new line becomes the sending identity and
+// asks that question there.
 const switchingWaId = '919700000003';
 const { candidate: switching } = await getOrCreateCandidate({
   waId: switchingWaId,
@@ -165,18 +165,19 @@ await handleInboundMessage({
 
 const afterSwitch = await findConversation(switchingWaId);
 assert.equal(afterSwitch?.phoneNumberId, 'SECOND-LINE', 'reply stayed on the previous bot line');
-assert.equal(afterSwitch?.currentStep, 'menu:resume', 'number switch did not open resume choice');
-assert.equal(afterSwitch?.resumeStep, 'full_name', 'the unfinished question was not preserved');
+assert.equal(afterSwitch?.currentStep, 'full_name', 'the unfinished question was not preserved');
+assert.ok(!afterSwitch?.profile?.fullName, 'the first word on the new line was taken as a name');
 
 const switchTurns = await turnsFor(switchingWaId);
 const switchReply = switchTurns.filter((turn) => turn.direction === 'outbound').at(-1);
-assert.equal(switchReply?.step, 'menu:resume');
+assert.equal(switchReply?.step, 'full_name');
 assert.match(switchReply?.text ?? '', /^Welcome back/);
+assert.match(switchReply?.text ?? '', /full name/, 'the question was not asked on the new line');
 assert.doesNotMatch(switchReply?.text ?? '', /Sorry, I could not use that as an answer/);
 
 await closeDb();
 await mongo.stop();
 
 console.log(
-  '\n\x1b[32mok\x1b[0m  one question accepts one option; changing bot line offers resume\n',
+  '\n\x1b[32mok\x1b[0m  one question accepts one option; changing bot line asks it again there\n',
 );

@@ -12,9 +12,9 @@
  */
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
-import { MongoMemoryServer } from 'mongodb-memory-server';
+import { createTestMongo } from './testing/mongo.js';
 
-const mongo = await MongoMemoryServer.create();
+const mongo = await createTestMongo();
 process.env.NODE_ENV = 'test';
 process.env.MONGODB_URI = mongo.getUri();
 process.env.MONGODB_DB = 'agent_resume_webhook_test';

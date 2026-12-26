@@ -21,7 +21,7 @@
  */
 
 import { config } from '../config.js';
-import type { CandidateDoc, StoredJobQuestion } from '../db/models.js';
+import { ENQUIRY_ID_PREFIX, type CandidateDoc, type StoredJobQuestion } from '../db/models.js';
 import { contactNumbersFor, normalizePassportNumber } from '../identity.js';
 import { destinationCountryOf, labelFor, stepsFor } from '../conversation/flow.js';
 import { generatedOptionId } from '../conversation/render.js';
@@ -407,6 +407,21 @@ export function toCrmPayload(
 }
 
 /**
+ * Registered, and has since asked for a person. They did finish registering,
+ * and the CRM must not go back to showing them as half done because staff now
+ * have the chat. Somebody who only ever asked for a call back has an enquiry
+ * number in place of an Application ID.
+ */
+function withStaffSinceRegistering(candidate: CandidateDoc): boolean {
+  return (
+    candidate.stage === 'HUMAN_HANDOFF' &&
+    !!candidate.completedAt &&
+    !!candidate.candidateId &&
+    !candidate.candidateId.startsWith(`${ENQUIRY_ID_PREFIX}-`)
+  );
+}
+
+/**
  * How far through the conversation this candidate is.
  *
  * Derived rather than stored: `stage` is the conversation's own state machine
@@ -417,7 +432,7 @@ export function registrationStateOf(candidate: CandidateDoc): CrmRegistrationSta
   const outstanding = documentsStillToAskFor(candidate);
 
   const state: CrmRegistrationState = {
-    complete: candidate.stage === 'REGISTRATION_COMPLETED',
+    complete: candidate.stage === 'REGISTRATION_COMPLETED' || withStaffSinceRegistering(candidate),
     // Only two branches ever reach the CRM. A business enquiry is filed
     // elsewhere and a tracking lookup is not a record at all.
     enquiry: candidate.enquiry === 'staff' ? 'staff' : 'apply',

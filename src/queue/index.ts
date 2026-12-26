@@ -20,7 +20,14 @@ export interface JobPayloads {
      * before this field existed, which means the main number.
      */
     phoneNumberId?: string;
+    /** An `unsupported` message that has already waited for the photo it may announce. */
+    waited?: boolean;
   };
+  /**
+   * A document still being read after `TUNABLES.checkingNoteSeconds`: worth one
+   * line to say so, unless something has been said since it arrived.
+   */
+  document_note: { waId: string; docType: string; since: number };
   /** One stored document ready for OCR. OCR is slow (120s), so it never runs inline. */
   ocr: { waId: string; docType: string; uploadId: string };
   /**

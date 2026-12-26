@@ -32,6 +32,7 @@ import {
   candidates,
   currentUpload,
   closeOpenSession,
+  fileNear,
   refileConversation,
   findConversation,
   findConversationById,
@@ -67,6 +68,7 @@ import { saveFile } from '../storage/index.js';
 import { coalesceKey, queue, withCandidateLock } from '../queue/index.js';
 import * as copy from './copy.js';
 import {
+  DOCUMENT_FALLBACKS,
   sectionFieldsFor,
   sectionStepsFor,
   inferTradeAnswers,
@@ -77,6 +79,7 @@ import {
   MAX_JOB_QUESTIONS,
   nextStep,
   stepById,
+  stepsFor,
   stepsInSection,
   wantsSgMy,
   type Answer,
@@ -87,18 +90,45 @@ import {
   aadhaarFullyRead,
   attributeInboundDocument,
   initialSlots,
+  looksLikeAdvert,
   withMissingSlots,
 } from './checklist.js';
-import { extractFromCv, normaliseDate, profileFromIdentityDocument } from './cv.js';
+import {
+  asksForStatus,
+  isSmallTalk,
+  mannersOf,
+  onlyAgrees,
+  saysNo,
+  saysNothingToChange,
+  saysYes,
+} from './courtesy.js';
+import { dateFromReply, extractFromCv, normaliseDate, profileFromIdentityDocument } from './cv.js';
 import {
   externalCandidateDeliveryBlocked,
   nationalityBlocked,
   nationalityCheckPending,
   nationalityDecision,
 } from './eligibility.js';
+import { recordOcrJob } from '../ingestion/ledger.js';
 import { captureAttachment, ingestionForMessage } from '../ingestion/whatsapp.js';
-import { detectGlobalCommand, interpret } from './interpret.js';
+import {
+  detectGlobalCommand,
+  interpret,
+  resolveLocally,
+  type Interpretation,
+} from './interpret.js';
 import { ModelUnavailableError } from './model.js';
+import {
+  askedSince,
+  isQuiet,
+  justShown,
+  moreFilesComing,
+  overtaken,
+  shownSince,
+  timesSaid,
+  withRemark,
+  type Reason,
+} from './quiet.js';
 import { answerFromFaq } from './faq.js';
 import { explainWrongDocument, respondInContext, type RespondOutcome } from './respond.js';
 import {
@@ -125,9 +155,9 @@ import { isBotSuppressedNumber } from '../crm/suppression.js';
 const WINDOW_MS = 24 * 60 * 60 * 1000;
 
 /**
- * Points in the conversation that are not flow questions: the menus, and the two
- * follow-ups that hang off an UPDATE. Stored in `currentStep` like any other, so
- * a candidate who walks away mid-menu comes back to it rather than to the start.
+ * Points in the conversation that are not flow questions: the menus, and what is
+ * asked from them (an Application ID, a document to add). Stored in `currentStep`
+ * like any other, so a reply is read against whatever asked for it.
  */
 const MENU = {
   returning: 'menu:returning',
@@ -152,6 +182,8 @@ const MENU = {
    */
   forgotMobile: 'ask:forgot_mobile',
   forgotDob: 'ask:forgot_dob',
+  /** "Would you like our staff to call you about this job?" (`answerJobPoster`). */
+  poster: 'menu:poster',
 } as const;
 
 /**
@@ -166,6 +198,13 @@ const FORGOT_ID_WORDS =
 
 /** Suffix marking the free-text follow-up to an "Other" choice. */
 const OTHER_SUFFIX = '#other';
+
+/** Whether an open step is one of `MENU` rather than a question of the flow. */
+const isPseudo = (step: string): boolean => step.startsWith('menu:') || step.startsWith('ask:');
+
+/** "Start again" in words, half-way through a registration. */
+const RESTART_WORDS =
+  /^\s*(?:re-?start|start\s+(?:again|over|fresh|from\s+(?:the\s+)?(?:beginning|start|first)))\s*[.!]*\s*$/i;
 
 /**
  * Documents whose acknowledgement waits for extraction rather than for arrival.
@@ -424,7 +463,10 @@ async function persistOutbound(
   step?: string,
 ): Promise<void> {
   const now = new Date();
-  const wamid = results[0]?.wamid;
+  // The last part, because it is the one with the buttons: a question too long
+  // for an interactive message goes out as text first, and a tap refers back to
+  // the part it was on.
+  const wamid = results.at(-1)?.wamid;
   await appendTurn({
     waId: candidate.waId,
     direction: 'outbound',
@@ -437,7 +479,10 @@ async function persistOutbound(
     shadowed: results.some((r) => r.shadowed),
     at: now,
   });
-  await setState(candidate, { lastOutboundAt: now });
+  await setState(candidate, {
+    lastOutboundAt: now,
+    ...(step ? { stepShown: { step, at: now } } : {}),
+  });
 }
 
 /**
@@ -445,11 +490,11 @@ async function persistOutbound(
  * when it may.
  *
  * `handleInboundMessage` already refuses both kinds of number before a turn
- * starts, but scheduled sends (the §21 reminder, the idle-session notice) start
- * from a stored record. An agent who first wrote to the public number as a
- * candidate has such a record, and so does anyone suppressed after they began,
- * so the check sits on the send itself. Errors throw: not knowing is not
- * permission.
+ * starts, but what is sent later (the §21 reminder, the answer to a document
+ * that has been read) starts from a stored record. An agent who first wrote to
+ * the public number as a candidate has such a record, and so does anyone
+ * suppressed after they began, so the check sits on the send itself. Errors
+ * throw: not knowing is not permission.
  */
 async function candidateSendBlocked(
   phone: string,
@@ -517,6 +562,141 @@ async function ask(
 ): Promise<void> {
   await reply(candidate, await renderChoices(body, options, candidate, vars), step);
   await setState(candidate, { currentStep: step });
+}
+
+/** Their name as a greeting carries it, or nothing when there is none worth using. */
+function named(candidate: CandidateDoc, before = ', '): string {
+  const name = (candidate.profile?.fullName ?? candidate.profileName ?? '')
+    .replace(/[^\p{L}\p{M}\u200C\u200D\s.'-]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return /\p{L}[\p{L}\p{M}]/u.test(name) && name.length <= 40 ? `${before}${name}` : '';
+}
+
+/** The line above a question, in their language. */
+async function leadText(candidate: CandidateDoc, lead: Localised | string): Promise<string> {
+  if (typeof lead === 'string') return lead;
+  return (await renderMessage(lead, candidate, { name: named(candidate) })).body;
+}
+
+/** Leads that only say hello or carry on. The opening menu says hello itself. */
+const OPENERS: ReadonlySet<Localised | string> = new Set<Localised | string>([
+  copy.GREETING_CONTINUE,
+  copy.WELCOME_BACK,
+  copy.CONTINUE_BELOW,
+]);
+
+/** A question, under a line of explanation where there is one. Always one message. */
+async function renderQuestion(
+  candidate: CandidateDoc,
+  step: FlowStep,
+  lead?: Localised | string | null,
+): Promise<Outbound> {
+  if (!lead || (step.id === 'entry' && OPENERS.has(lead))) return renderStep(step, candidate);
+  return renderRetry(step, candidate, await leadText(candidate, lead));
+}
+
+/* ─────────────────────────────────────────────────────────────────────────────
+ * Saying it again
+ * ───────────────────────────────────────────────────────────────────────────*/
+
+/** One inbound message, as the rest of the turn needs it. */
+interface Turn {
+  msg: MessageDoc;
+  /** What they typed, or what their voice note says. */
+  text: string;
+  /** A voice note that could not be transcribed. */
+  voiceNoteUnread: boolean;
+  /**
+   * Nothing in it the bot can read: a contact card, a location pin, a view-once
+   * photo. Not an answer, and not a wrong answer either.
+   */
+  unreadable: boolean;
+  /** Back after a quiet spell, or writing to another of the agency's numbers. */
+  returning: boolean;
+  /** Writing to another number, where the open question is not on screen. */
+  movedLine: boolean;
+  /** The queue is running this message again after a failure. */
+  retried: boolean;
+}
+
+/**
+ * Makes a remark about what is open, unless it is still in front of them.
+ *
+ * Everything that repeats a question or a menu goes through here, so that four
+ * messages in a row get one reply. The remark is noted after it is sent: a send
+ * that fails is tried again, and must not find itself marked as done.
+ */
+async function sayOnce(
+  candidate: CandidateDoc,
+  turn: Turn,
+  step: string,
+  reason: Reason,
+  say: () => Promise<void>,
+): Promise<void> {
+  if (
+    (!turn.movedLine && isQuiet(candidate, step, reason)) ||
+    (await overtaken(turn.msg, step))
+  ) {
+    logger.info({ waId: candidate.waId, step, reason }, 'not repeated: it is still on their screen');
+    return;
+  }
+  await say();
+  await setState(candidate, { reasked: withRemark(candidate, step, reason) });
+}
+
+const LEADS: Partial<Record<Reason, Localised>> = {
+  question: copy.OUT_OF_SCOPE,
+  greeting: copy.GREETING_CONTINUE,
+  file: copy.DOCUMENT_NEEDS_FILE,
+  unreadable: copy.UNSUPPORTED_MESSAGE,
+  voice: copy.VOICE_NOT_UNDERSTOOD,
+  busy: copy.BUSY_TRY_AGAIN,
+  saved: copy.FILE_SAVED,
+  late: copy.CONTINUE_BELOW,
+};
+
+/** What a welcome back says better: these replies only miss because they have been away. */
+const FORGIVEN: ReadonlySet<Reason> = new Set<Reason>(['unclear', 'greeting', 'nudge', 'late']);
+
+/** The line above a question that is repeated. */
+function leadFor(
+  candidate: CandidateDoc,
+  turn: Turn,
+  step: string,
+  reason: Reason,
+): Localised | undefined {
+  if (turn.returning && FORGIVEN.has(reason)) return copy.WELCOME_BACK;
+  // The same sentence twice reads as the bot not listening.
+  if (reason === 'unclear') {
+    return timesSaid(candidate, step, reason) ? copy.ANSWER_NOT_RIGHT : copy.UNCLEAR;
+  }
+  return LEADS[reason];
+}
+
+/** Puts a flow question to them again. `null` for the question alone. */
+async function repeatQuestion(
+  candidate: CandidateDoc,
+  step: FlowStep,
+  turn: Turn,
+  reason: Reason,
+  lead: Localised | string | null | undefined = leadFor(candidate, turn, step.id, reason),
+): Promise<void> {
+  await sayOnce(candidate, turn, step.id, reason, async () => {
+    await reply(candidate, await renderQuestion(candidate, step, lead), step.id);
+    if (candidate.currentStep !== step.id) await setState(candidate, { currentStep: step.id });
+  });
+}
+
+/** The same for a menu, or for something asked from one. */
+async function repeatMenu(
+  candidate: CandidateDoc,
+  menu: string,
+  turn: Turn,
+  reason: Reason,
+  text: MenuText = { lead: leadFor(candidate, turn, menu, reason) },
+): Promise<void> {
+  await sayOnce(candidate, turn, menu, reason, () => showMenu(candidate, menu, text));
 }
 
 /* ─────────────────────────────────────────────────────────────────────────────
@@ -840,17 +1020,28 @@ async function ensureJobLevel(candidate: CandidateDoc): Promise<void> {
   );
 }
 
+interface Asking {
+  /**
+   * The lead says something by itself ("Passport received"), so it is worth
+   * sending even where no question follows it.
+   */
+  ack?: boolean;
+  /** When the file came in. A question that has gone up since is not repeated. */
+  since?: Date;
+}
+
 /**
  * Asks the first question that applies and is not already answered.
  *
  * `lead` prefixes it in the same message, for callers that have something to
- * explain first — a tap on a question that has moved on, say. One bubble, not
+ * say first: "Passport received", "No problem, send it later". One bubble, not
  * two: on a phone the question can otherwise arrive above the sentence
  * explaining it.
  */
 async function askNextQuestion(
   candidate: CandidateDoc,
   lead?: Localised | string,
+  { ack = false, since }: Asking = {},
 ): Promise<void> {
   // If the selected job and supporting evidence decide its specialist questions,
   // record that now so the disambiguation question is skipped entirely (§8).
@@ -910,22 +1101,17 @@ async function askNextQuestion(
   const step = nextStep(candidate);
 
   if (!step) {
-    if (candidate.enquiry === 'b2b') {
-      await completeB2bEnquiry(candidate);
-      return;
-    }
-    if (candidate.enquiry === 'staff') {
-      await completeStaffEnquiry(candidate);
-      return;
-    }
-    if (candidate.stage === 'REGISTRATION_COMPLETED') {
-      // Already registered and there is nothing outstanding — this is the tail
-      // of an update, not a second registration.
-      await tell(candidate, copy.UPDATE_SAVED);
-      await setState(candidate, { currentStep: undefined, editQueue: [] });
-      return;
-    }
-    await completeRegistration(candidate);
+    await finish(candidate, lead, ack);
+    return;
+  }
+
+  if (
+    since &&
+    candidate.currentStep === step.id &&
+    candidate.stepShown?.step === step.id &&
+    candidate.stepShown.at > since
+  ) {
+    if (lead) await reply(candidate, { kind: 'text', body: await leadText(candidate, lead) });
     return;
   }
 
@@ -935,13 +1121,11 @@ async function askNextQuestion(
     await clearListPage(candidate);
   }
 
-  await reply(
-    candidate,
-    lead ? await renderRetry(step, candidate, lead) : await renderStep(step, candidate),
-    step.id,
-  );
+  await reply(candidate, await renderQuestion(candidate, step, lead), step.id);
 
   const patch: Partial<CandidateDoc> = { currentStep: step.id };
+  // Whatever a menu was opened over has been overtaken by this question.
+  if (candidate.resumeStep) patch.resumeStep = undefined;
 
   // Stage tracks how far registration got, and a registered candidate editing
   // one section has not become unregistered. §18 and §22 both say an edit opens
@@ -979,6 +1163,44 @@ async function askNextQuestion(
  * Endings
  * ───────────────────────────────────────────────────────────────────────────*/
 
+/** Nothing left to ask: the enquiry is filed, the registration done, or the update saved. */
+async function finish(
+  candidate: CandidateDoc,
+  lead: Localised | string | undefined,
+  ack: boolean,
+): Promise<void> {
+  if (candidate.enquiry === 'b2b') {
+    await completeB2bEnquiry(candidate, lead);
+    return;
+  }
+
+  // Staff who hand a finished enquiry back to the bot have dealt with it. Filing
+  // it again would thank the candidate again and pause the bot again.
+  const dealtWith = !!candidate.completedAt && !!candidate.humanHandoff?.returnedAt;
+  if (candidate.enquiry === 'staff' && !dealtWith) {
+    await completeStaffEnquiry(candidate);
+    return;
+  }
+
+  if (candidate.stage !== 'REGISTRATION_COMPLETED') {
+    await completeRegistration(candidate);
+    return;
+  }
+
+  // Already registered: this is the tail of an update or a document sent in
+  // afterwards, not a second registration. A document is only acknowledged.
+  const parts = [
+    ...(lead ? [await leadText(candidate, lead)] : []),
+    ...(ack ? [] : [await leadText(candidate, copy.UPDATE_SAVED)]),
+  ];
+  if (parts.length) await reply(candidate, { kind: 'text', body: parts.join('\n\n') });
+
+  // A menu that was open when the document came in stays open.
+  const open = candidate.currentStep ?? '';
+  if (ack && isPseudo(open) && open !== MENU.certificate) return;
+  await setState(candidate, { currentStep: undefined, resumeStep: undefined, editQueue: [] });
+}
+
 /**
  * §24. The only function allowed to pause automation for staff. It is called
  * only after the intake reached through Other → Talk to staff is complete.
@@ -1013,6 +1235,11 @@ async function completeRequestedStaffHandoff(
  * bubble — the same rule the rest of the bot follows for a lead line.
  */
 async function startB2bEnquiry(candidate: CandidateDoc): Promise<void> {
+  if (candidate.stage === 'B2B_COMPLETED') {
+    await completeB2bEnquiry(candidate);
+    return;
+  }
+
   // Moves the record out of `candidates` and into `b2b_enquiries` first, so
   // every write from here on — the name, the document slots, the stage — lands
   // in the B2B collection and nothing of theirs is left behind in the other.
@@ -1026,13 +1253,20 @@ async function startB2bEnquiry(candidate: CandidateDoc): Promise<void> {
  * Closes it: everything asked for is in and CRM review can begin.
  *
  * Not `completeRegistration` — a business contact has no application, so there
- * is no Application ID to issue and nothing for §25 tracking to read. What they
- * They receive a neutral submission confirmation. Approval and Sourcing Hub
- * export remain CRM actions; this does not pause their chat for staff.
+ * is no Application ID to issue and nothing for §25 tracking to read. They
+ * receive a neutral submission confirmation. Approval and Sourcing Hub export
+ * remain CRM actions; this does not pause their chat for staff.
  */
-async function completeB2bEnquiry(candidate: CandidateDoc): Promise<void> {
+async function completeB2bEnquiry(
+  candidate: CandidateDoc,
+  lead?: Localised | string,
+): Promise<void> {
+  const opening = lead ? await leadText(candidate, lead) : undefined;
+
   if (candidate.stage === 'B2B_COMPLETED') {
-    await tell(candidate, copy.B2B_ALREADY_SUBMITTED);
+    const body = opening ?? (await leadText(candidate, copy.B2B_ALREADY_SUBMITTED));
+    await reply(candidate, { kind: 'text', body });
+    await setState(candidate, { currentStep: undefined });
     return;
   }
   const completedAt = candidate.completedAt ?? new Date();
@@ -1045,7 +1279,8 @@ async function completeB2bEnquiry(candidate: CandidateDoc): Promise<void> {
     sessionEndedAt: completedAt,
   });
   await recordAudit({ waId: candidate.waId, event: 'b2b_enquiry_completed' });
-  await tell(candidate, copy.B2B_COMPLETE);
+  const done = await leadText(candidate, copy.B2B_COMPLETE);
+  await reply(candidate, { kind: 'text', body: opening ? `${opening}\n\n${done}` : done });
 
   // The completed row is now visible in the CRM B2B review endpoint. Sourcing
   // export is deliberately not queued here: only CRM approval may do that.
@@ -1075,6 +1310,8 @@ export async function returnConversationToBot(waId: string): Promise<boolean> {
   });
 
   await recordAudit({ waId, candidateId: candidate.candidateId, event: 'handoff_returned' });
+  // Something already finished leaves nothing to ask, and so nothing to send.
+  if (candidate.completedAt && !nextStep(candidate)) return true;
   await askNextQuestion(candidate);
   return true;
 }
@@ -1122,9 +1359,13 @@ async function releaseLegacyAutomaticHandoff(candidate: CandidateDoc): Promise<b
 }
 
 async function completeRegistration(candidate: CandidateDoc): Promise<void> {
+  if (nationalityBlocked(candidate)) return;
   // A queued CV/passport satisfies its document slot, but nationality has not
   // been decided yet. OCR completion resumes the flow.
-  if (nationalityCheckPending(candidate) || nationalityBlocked(candidate)) return;
+  if (nationalityCheckPending(candidate)) {
+    await tell(candidate, copy.CHECKING_DOCUMENT);
+    return;
+  }
 
   const candidateId = candidate.candidateId ?? (await nextCandidateId());
   const now = new Date();
@@ -1206,7 +1447,7 @@ export async function reopenCvForCrm(candidate: CandidateDoc): Promise<void> {
     profile: { ...candidate.profile, cvRequired: true },
   });
 
-  await tell(candidate, copy.CRM_NEEDS_CV);
+  await ask(candidate, copy.CRM_NEEDS_CV, [], 'cv');
   logger.info({ waId: candidate.waId }, 'cv re-requested at the crm policy’s insistence');
 }
 
@@ -1311,15 +1552,15 @@ async function startTracking(candidate: CandidateDoc): Promise<void> {
   // through, whereas a first-time contact may well be tracking a registration
   // made on another number and does need to be asked.
   if (!candidate.candidateId && candidate.consent?.given) {
-    await ask(candidate, copy.TRACK_NOT_REGISTERED, copy.RESUME_CHOICES, MENU.resume);
+    await openMenu(candidate, MENU.resume, { body: copy.TRACK_NOT_REGISTERED });
     return;
   }
 
-  await tell(candidate, copy.TRACK_ASK_ID);
+  await openMenu(candidate, MENU.trackId);
   // Any half-finished check from a previous attempt goes: a fresh lookup starts
   // with a fresh id, and inheriting someone else's attempt count would be both
   // confusing and wrong.
-  await setState(candidate, { currentStep: MENU.trackId, tracking: undefined });
+  await setState(candidate, { tracking: undefined });
 }
 
 /**
@@ -1355,18 +1596,17 @@ async function lookUpApplication(candidate: CandidateDoc, typed: string): Promis
       return;
     }
 
-    await tell(candidate, copy.TRACK_ASK_DOB);
     await setState(candidate, {
-      currentStep: MENU.trackDob,
       tracking: { candidateId: record.candidateId!, attempts: 0, startedAt: new Date() },
     });
+    await openMenu(candidate, MENU.trackDob);
     return;
   }
 
   // Their own registration simply is not finished. Saying "not found" would be
   // technically true and useless — offer to carry on instead.
   if (!candidate.candidateId) {
-    await ask(candidate, copy.TRACK_NOT_REGISTERED, copy.RESUME_CHOICES, MENU.resume);
+    await openMenu(candidate, MENU.resume, { body: copy.TRACK_NOT_REGISTERED });
     return;
   }
 
@@ -1384,8 +1624,8 @@ async function lookUpApplication(candidate: CandidateDoc, typed: string): Promis
     return;
   }
 
-  await tell(candidate, copy.TRACK_NOT_FOUND);
-  await setState(candidate, { currentStep: MENU.trackId, tracking });
+  await ask(candidate, copy.TRACK_NOT_FOUND, [], MENU.trackId);
+  await setState(candidate, { tracking });
 }
 
 /**
@@ -1400,7 +1640,7 @@ async function lookUpApplication(candidate: CandidateDoc, typed: string): Promis
  * and burning one of three chances on a misunderstanding would punish the
  * candidate this check exists to protect.
  */
-async function verifyTrackingDob(candidate: CandidateDoc, typed: string): Promise<void> {
+async function verifyTrackingDob(candidate: CandidateDoc, turn: Turn): Promise<void> {
   const tracking = candidate.tracking;
   if (!tracking?.candidateId) {
     // The check was cleared underneath us — a restart, a deletion, a staff
@@ -1409,9 +1649,9 @@ async function verifyTrackingDob(candidate: CandidateDoc, typed: string): Promis
     return;
   }
 
-  const supplied = normaliseDate(typed);
+  const supplied = dateFromReply(turn.text);
   if (!supplied) {
-    await tell(candidate, copy.TRACK_DOB_UNREADABLE);
+    await askForReadableDate(candidate, turn, MENU.trackDob);
     return;
   }
 
@@ -1451,11 +1691,21 @@ async function verifyTrackingDob(candidate: CandidateDoc, typed: string): Promis
     return;
   }
 
-  await setState(candidate, {
-    tracking: { ...tracking, attempts },
-    currentStep: MENU.trackDob,
-  });
-  await tell(candidate, copy.TRACK_DOB_WRONG, { remaining: String(remaining) });
+  await setState(candidate, { tracking: { ...tracking, attempts } });
+  await ask(candidate, copy.TRACK_DOB_WRONG, [], MENU.trackDob, { remaining: String(remaining) });
+}
+
+/**
+ * Asks for a date again after one we could not read. Every attempt deserves to
+ * be told, unless the next one is already here.
+ */
+async function askForReadableDate(
+  candidate: CandidateDoc,
+  turn: Turn,
+  step: string,
+): Promise<void> {
+  if (await overtaken(turn.msg, step)) return;
+  await ask(candidate, copy.TRACK_DOB_UNREADABLE, [], step);
 }
 
 /* ─────────────────────────────────────────────────────────────────────────────
@@ -1477,15 +1727,29 @@ async function verifyTrackingDob(candidate: CandidateDoc, typed: string): Promis
  * business contact is not a person applying for anything.
  */
 async function startStaffEnquiry(candidate: CandidateDoc): Promise<void> {
-  await setState(candidate, { enquiry: 'staff', currentStep: undefined, unclearCount: 0 });
+  // Their enquiry is with staff already, in the list it is reviewed from.
+  if (candidate.stage === 'B2B_COMPLETED') {
+    await completeB2bEnquiry(candidate);
+    return;
+  }
+
+  // A business contact's record is kept apart. This one belongs with the rest.
+  await refileConversation(candidate, 'staff');
+  await setState(candidate, {
+    enquiry: 'staff',
+    currentStep: undefined,
+    resumeStep: undefined,
+    unclearCount: 0,
+    // A fresh request, whatever became of an earlier one.
+    humanHandoff: undefined,
+  });
   await recordAudit({
     waId: candidate.waId,
     event: 'staff_enquiry_started',
     detail: 'asked to speak to a person; collecting details first',
   });
 
-  await tell(candidate, copy.STAFF_INTAKE_START);
-  await askNextQuestion(candidate);
+  await askNextQuestion(candidate, copy.STAFF_INTAKE_START);
 }
 
 /**
@@ -1553,37 +1817,29 @@ async function completeStaffEnquiry(candidate: CandidateDoc): Promise<void> {
  * §25  "I have lost my Application ID"
  * ───────────────────────────────────────────────────────────────────────────*/
 
-/** Opens the lookup. Offered once two ids have missed, never before. */
-async function startForgotIdLookup(candidate: CandidateDoc): Promise<void> {
-  await tell(candidate, copy.TRACK_FORGOT_ASK_MOBILE);
+/** Opens the lookup: for somebody who says they lost the id, or who has missed it twice. */
+async function startForgotIdLookup(
+  candidate: CandidateDoc,
+  lead?: Localised | string,
+): Promise<void> {
   await setState(candidate, {
-    currentStep: MENU.forgotMobile,
     tracking: {
       ...(candidate.tracking ?? { attempts: 0, startedAt: new Date() }),
       forgotMobile: undefined,
     },
   });
+  await openMenu(candidate, MENU.forgotMobile, { lead });
 }
 
 /** Holds the mobile number and asks for the date that has to go with it. */
-async function receiveForgotMobile(candidate: CandidateDoc, typed: string): Promise<void> {
-  const digits = typed.replace(/\D/g, '');
-
-  // Not a number at all. Costs no attempt — the attempts exist to bound
-  // guessing at a date of birth, and this is somebody mistyping a phone number.
-  if (digits.length < 6) {
-    await tell(candidate, copy.TRACK_FORGOT_ASK_MOBILE);
-    return;
-  }
-
+async function receiveForgotMobile(candidate: CandidateDoc, digits: string): Promise<void> {
   await setState(candidate, {
-    currentStep: MENU.forgotDob,
     tracking: {
       ...(candidate.tracking ?? { attempts: 0, startedAt: new Date() }),
       forgotMobile: digits,
     },
   });
-  await tell(candidate, copy.TRACK_FORGOT_ASK_DOB);
+  await openMenu(candidate, MENU.forgotDob);
 }
 
 /**
@@ -1599,7 +1855,7 @@ async function receiveForgotMobile(candidate: CandidateDoc, typed: string): Prom
  * recorded on the profile, because a candidate whose CV gave a different number
  * has both on file and may quote either.
  */
-async function verifyForgotIdentity(candidate: CandidateDoc, typed: string): Promise<void> {
+async function verifyForgotIdentity(candidate: CandidateDoc, turn: Turn): Promise<void> {
   const tracking = candidate.tracking;
   const mobile = tracking?.forgotMobile;
   if (!mobile) {
@@ -1608,9 +1864,9 @@ async function verifyForgotIdentity(candidate: CandidateDoc, typed: string): Pro
     return;
   }
 
-  const supplied = normaliseDate(typed);
+  const supplied = dateFromReply(turn.text);
   if (!supplied) {
-    await tell(candidate, copy.TRACK_DOB_UNREADABLE);
+    await askForReadableDate(candidate, turn, MENU.forgotDob);
     return;
   }
 
@@ -1657,8 +1913,10 @@ async function verifyForgotIdentity(candidate: CandidateDoc, typed: string): Pro
   await setState(candidate, {
     tracking: { ...(tracking ?? { attempts: 0, startedAt: new Date() }), forgotAttempts: attempts },
   });
-  await tell(candidate, copy.TRACK_FORGOT_NO_MATCH, { remaining: String(remaining) });
-  await startForgotIdLookup(candidate);
+  const missed = await renderMessage(copy.TRACK_FORGOT_NO_MATCH, candidate, {
+    remaining: String(remaining),
+  });
+  await startForgotIdLookup(candidate, missed.body);
 }
 
 /**
@@ -1700,7 +1958,7 @@ async function deleteProfile(candidate: CandidateDoc): Promise<void> {
         editQueue: [],
         updatedAt: now,
       },
-      $unset: { pendingMulti: '', currentStep: '' },
+      $unset: { pendingMulti: '', currentStep: '', resumeStep: '' },
     },
   );
 
@@ -1709,6 +1967,7 @@ async function deleteProfile(candidate: CandidateDoc): Promise<void> {
     profile: {},
     fieldMeta: {},
     currentStep: undefined,
+    resumeStep: undefined,
   });
 
   await tell(candidate, copy.DELETED);
@@ -1753,10 +2012,16 @@ interface Ingested {
 async function ingestDocument(candidate: CandidateDoc, msg: MessageDoc): Promise<Ingested> {
   if (!msg.mediaId) return {};
 
+  // A forwarded job advert asks for that job. Filed as a document it became
+  // somebody's passport, and they were told it was not clear enough to read. It
+  // is kept with the job posters instead, and never read (`answerJobPoster`).
+  const advert = msg.type === 'image' && looksLikeAdvert(msg.text) && candidate.enquiry !== 'b2b';
+
   const step = candidate.currentStep ? stepById(candidate.currentStep) : undefined;
-  const docType = attributeInboundDocument(candidate, {
+  const docType = advert ? 'job_poster' : attributeInboundDocument(candidate, {
     caption: msg.text,
     filename: msg.filename,
+    mimeType: msg.mimeType,
     expecting: candidate.currentStep === MENU.certificate ? 'certificate' : step?.document,
   });
 
@@ -2000,15 +2265,20 @@ async function drainEditQueue(candidate: CandidateDoc, stepId: string): Promise<
  * ───────────────────────────────────────────────────────────────────────────*/
 
 /**
+ * What is left of the turn: nothing, or the next question, with a line above it
+ * where there is something to say first.
+ */
+type SpecialOutcome = 'handled' | { lead?: Localised };
+
+/**
  * Handles steps whose answer changes something other than a profile field —
  * consent, language, the confirmation, and the answers that end a conversation.
- * Returns true when the turn is completely handled.
  */
 async function handleSpecialStep(
   candidate: CandidateDoc,
   step: FlowStep,
   answer: Answer,
-): Promise<boolean> {
+): Promise<SpecialOutcome> {
   const chosen = answer.ids?.[0];
 
   switch (step.id) {
@@ -2019,33 +2289,33 @@ async function handleSpecialStep(
         case 'other':
           // Neither of the two things behind this is a job application, so
           // nothing is recorded yet — the second menu decides which it is.
-          await ask(candidate, copy.OTHER_PROMPT, copy.OTHER_CHOICES, MENU.other);
-          return true;
+          await openMenu(candidate, MENU.other);
+          return 'handled';
 
         case 'track':
           await setState(candidate, { enquiry: 'track' });
           await startTracking(candidate);
-          return true;
+          return 'handled';
 
         case 'no':
           await tell(candidate, copy.NOT_LOOKING);
           await setState(candidate, { status: 'not_interested', currentStep: undefined });
-          return true;
+          return 'handled';
 
         default:
           await setState(candidate, { enquiry: 'apply' });
-          return false;
+          return {};
       }
 
     case 'language':
       // `languageChosen` is what marks §3 answered — the engine's own guess
       // never sets it, so the question is asked exactly once, by choice.
       await setState(candidate, { language: chosen as Language, languageChosen: true });
-      return false;
+      return {};
 
     case 'language_other':
       await setState(candidate, { languageOther: answer.value });
-      return false;
+      return {};
 
     case 'consent':
       if (chosen === 'no') {
@@ -2057,7 +2327,7 @@ async function handleSpecialStep(
           currentStep: undefined,
         });
         await recordAudit({ waId: candidate.waId, event: 'consent_refused' });
-        return true;
+        return 'handled';
       }
       await setState(candidate, {
         consent: { given: true, at: new Date(), source: 'whatsapp_chat' },
@@ -2068,61 +2338,54 @@ async function handleSpecialStep(
         event: 'consent_given',
         detail: 'confirmed in WhatsApp chat',
       });
-      return false;
+      return {};
 
     case 'cv':
       if (chosen === 'upload_cv') {
         const cv = withMissingSlots(candidate.documents).cv;
-        // An old interactive button can still be tapped after a CV has already
-        // arrived. Treat the stored upload as authoritative: never tell the
-        // candidate to attach the same file again.
+        // Their CV is already here. While it is being read the next question is
+        // on its way, so there is nothing to add.
         if (cv?.documentId) {
-          if (cv.status === 'ocr_queued') await tell(candidate, copy.CV_RECEIVED);
-          else await askNextQuestion(candidate);
-          return true;
+          if (cv.status !== 'ocr_queued') await askNextQuestion(candidate);
+          return 'handled';
         }
         // A button cannot open a file picker; all it can do is say "go ahead".
         await tell(candidate, copy.GO_AHEAD);
-        return true;
+        return 'handled';
       }
       if (chosen === 'no_cv' || chosen === 'dont_have') {
         await markSlot(candidate, 'cv', 'unavailable');
-        await tell(candidate, copy.NO_CV_OK);
-        return false;
+        // Somebody already registered has no details left to be asked for.
+        return { lead: candidate.completedAt ? copy.NOTED : copy.NO_CV_OK };
       }
       if (chosen === 'later') {
         await markSlot(candidate, 'cv', 'promised');
-        await tell(candidate, copy.WILL_WAIT);
-        return false;
+        return { lead: copy.WILL_WAIT };
       }
-      return false;
+      return {};
 
     case 'confirm':
       if (chosen === 'correct') {
         // The same question ends two different things. A staff enquiry has no
         // registration to complete and nothing to hand to the CRM.
-        if (candidate.enquiry === 'staff') {
-          await completeStaffEnquiry(candidate);
-          return true;
-        }
-        await completeRegistration(candidate);
-        return true;
+        if (candidate.enquiry === 'staff') await completeStaffEnquiry(candidate);
+        else await completeRegistration(candidate);
+        return 'handled';
       }
       if (chosen === 'edit') {
-        await ask(candidate, copy.EDIT_PROMPT, copy.EDIT_CHOICES, MENU.edit);
-        return true;
+        await openMenu(candidate, MENU.edit);
+        return 'handled';
       }
-      return false;
+      return {};
 
     default:
       // A document step answered in words rather than with a file.
       if (step.document && (chosen === 'later' || chosen === 'dont_have')) {
         const promised = chosen === 'later';
         await markSlot(candidate, step.document, promised ? 'promised' : 'unavailable');
-        await tell(candidate, promised ? copy.WILL_WAIT : copy.NOTED);
-        return false;
+        return { lead: promised ? copy.WILL_WAIT : copy.NOTED };
       }
-      return false;
+      return {};
   }
 }
 
@@ -2172,7 +2435,7 @@ async function accumulateMultiSelect(
 
   const answer: Answer = { ids: pending, raw: pending.join(', '), tapped: wasTapped };
 
-  if (await handleSpecialStep(candidate, step, answer)) return 'handled';
+  if ((await handleSpecialStep(candidate, step, answer)) === 'handled') return 'handled';
   await recordAnswer(candidate, step, answer);
   if (pending.includes('other') && (await askForOtherText(candidate, step))) return 'handled';
 
@@ -2186,12 +2449,19 @@ function tradeQuestionFor(step: FlowStep): TradeQuestion | undefined {
 }
 
 /** Asks for the free text behind an "Other" choice, where the step defines one. */
-async function askForOtherText(candidate: CandidateDoc, step: FlowStep): Promise<boolean> {
+async function askForOtherText(
+  candidate: CandidateDoc,
+  step: FlowStep,
+  lead?: Localised,
+): Promise<boolean> {
   const question = tradeQuestionFor(step);
   if (!question?.otherPrompt) return false;
 
-  await reply(candidate, await renderMessage(question.otherPrompt, candidate), step.id);
-  await setState(candidate, { currentStep: `${step.id}${OTHER_SUFFIX}` });
+  const open = `${step.id}${OTHER_SUFFIX}`;
+  const prompt = await renderMessage(question.otherPrompt, candidate);
+  const body = lead ? `${await leadText(candidate, lead)}\n\n${prompt.body}` : prompt.body;
+  await reply(candidate, { ...prompt, body }, open);
+  await setState(candidate, { currentStep: open });
   return true;
 }
 
@@ -2240,6 +2510,7 @@ const MENU_CHOICES: Record<string, Choice[]> = {
   [MENU.delete]: copy.DELETE_CHOICES,
   [MENU.reminder]: copy.REMINDER_CHOICES,
   [MENU.resume]: copy.RESUME_CHOICES,
+  [MENU.poster]: copy.JOB_POSTER_CHOICES,
   [MENU.jobs]: [
     { id: 'yes', label: copy.YES },
     { id: 'no', label: copy.NO },
@@ -2255,7 +2526,27 @@ const MENU_PROMPTS: Record<string, Localised> = {
   [MENU.reminder]: copy.REMINDER,
   [MENU.resume]: copy.RESUME_PROMPT,
   [MENU.jobs]: copy.JOBS_ANSWER,
+  [MENU.certificate]: copy.SEND_CERTIFICATE,
+  [MENU.contact]: copy.CONTACT_PROMPT,
+  [MENU.trackId]: copy.TRACK_ASK_ID,
+  [MENU.trackDob]: copy.TRACK_ASK_DOB,
+  [MENU.forgotMobile]: copy.TRACK_FORGOT_ASK_MOBILE,
+  [MENU.forgotDob]: copy.TRACK_FORGOT_ASK_DOB,
+  [MENU.poster]: copy.JOB_POSTER_REGISTERED,
 };
+
+/** Menus that say hello themselves, so nothing above them should. */
+const GREETS: ReadonlySet<string> = new Set<string>([MENU.returning, MENU.resume, MENU.reminder]);
+
+/** Anything a menu says differently this time. */
+interface MenuText {
+  /** In place of the menu's own text. */
+  body?: Localised;
+  /** A line above it, in the same message. */
+  lead?: Localised | string;
+  /** In place of the menu's own rows. */
+  choices?: Choice[];
+}
 
 /** A menu dressed as a step, so the interpreter takes the same input everywhere. */
 function pseudoStep(menu: string): FlowStep {
@@ -2269,15 +2560,38 @@ function pseudoStep(menu: string): FlowStep {
   };
 }
 
-async function showReturningMenu(candidate: CandidateDoc): Promise<void> {
-  const name = candidate.profile?.fullName ?? candidate.profileName ?? '';
-  await ask(
+/** Puts up a menu, or asks for something from one. It is the open step from here. */
+async function showMenu(
+  candidate: CandidateDoc,
+  menu: string,
+  { body, lead, choices = MENU_CHOICES[menu] ?? [] }: MenuText = {},
+): Promise<void> {
+  const own =
+    menu === MENU.returning && candidate.candidateId ? copy.RETURNING : MENU_PROMPTS[menu];
+  const shape = await renderChoices(body ?? own ?? copy.UNCLEAR, choices, candidate, {
+    name: named(candidate, menu === MENU.reminder ? ' ' : ', '),
+    candidateId: candidate.candidateId,
+  });
+
+  const above =
+    lead && !(GREETS.has(menu) && OPENERS.has(lead)) ? await leadText(candidate, lead) : undefined;
+  await reply(
     candidate,
-    candidate.candidateId ? copy.RETURNING : copy.RETURNING_NO_ID,
-    copy.RETURNING_CHOICES,
-    MENU.returning,
-    { name, candidateId: candidate.candidateId },
+    above ? { ...shape, body: `${above}\n\n${shape.body}` } : shape,
+    menu,
   );
+  if (candidate.currentStep !== menu) await setState(candidate, { currentStep: menu });
+}
+
+/**
+ * Opens a menu over whatever was being asked, and remembers the question so that
+ * "Continue", or an answer typed past the menu, goes back to exactly that one.
+ * Another menu is not remembered: nobody comes back for a menu.
+ */
+async function openMenu(candidate: CandidateDoc, menu: string, text?: MenuText): Promise<void> {
+  const open = candidate.currentStep;
+  if (open && !isPseudo(open)) await setState(candidate, { resumeStep: open });
+  await showMenu(candidate, menu, text);
 }
 
 /** Maps the edit and update menus onto flow sections (§18, §22). */
@@ -2317,8 +2631,11 @@ async function startEdit(candidate: CandidateDoc, section: Section): Promise<voi
     return;
   }
 
+  // What was read off a passport we hold goes when the next one is read. Cleared
+  // here, it was gone for good: with a passport on file nothing asks for it.
+  const keep = section === 'documents' && !!candidate.documents?.passport?.documentId;
   const unset: Record<string, ''> = {};
-  for (const field of sectionFieldsFor(candidate, section)) {
+  for (const field of keep ? [] : sectionFieldsFor(candidate, section)) {
     unset[`profile.${field}`] = '';
     delete candidate.profile[field];
   }
@@ -2327,10 +2644,23 @@ async function startEdit(candidate: CandidateDoc, section: Section): Promise<voi
     await recordsFor(candidate.enquiry).updateOne({ _id: candidate._id }, { $unset: unset });
   }
 
+  const ids = steps.map((s) => s.id);
   await setState(candidate, {
-    editQueue: steps.map((s) => s.id),
+    // Added to whatever an earlier edit still has to ask: its answers have been
+    // cleared as well.
+    editQueue: [...new Set([...(candidate.editQueue ?? []), ...ids])],
     unclearCount: 0,
   });
+
+  // Every document question already has its answer, so a new file is the change.
+  if (section === 'documents' && !ids.includes(nextStep(candidate)?.id ?? '')) {
+    await setState(candidate, {
+      editQueue: (candidate.editQueue ?? []).filter((id) => !ids.includes(id)),
+    });
+    await openMenu(candidate, MENU.certificate, { body: copy.SEND_DOCUMENTS });
+    return;
+  }
+
   await askNextQuestion(candidate);
 }
 
@@ -2342,12 +2672,11 @@ async function handleMenuAnswer(
   switch (menu) {
     // "Other" (§2). This is the only menu that can start a staff intake.
     case MENU.other:
-      if (choiceId === 'b2b') {
-        await startB2bEnquiry(candidate);
-        return;
-      }
-      if (choiceId === 'staff') await startStaffEnquiry(candidate);
-      else await ask(candidate, copy.OTHER_PROMPT, copy.OTHER_CHOICES, MENU.other);
+      // Opening the business branch moves the record out of `candidates`, which
+      // is no place to take somebody's registration. Staff can help them instead.
+      if (choiceId === 'b2b' && !candidate.candidateId) await startB2bEnquiry(candidate);
+      else if (choiceId === 'b2b' || choiceId === 'staff') await startStaffEnquiry(candidate);
+      else await showMenu(candidate, menu);
       return;
 
     case MENU.returning:
@@ -2357,60 +2686,63 @@ async function handleMenuAnswer(
           return;
         case 'check_jobs':
           await tell(candidate, copy.JOBS_ANSWER);
-          await showReturningMenu(candidate);
+          await setState(candidate, { currentStep: undefined });
           return;
         case 'update':
-          await ask(candidate, copy.UPDATE_PROMPT, copy.UPDATE_CHOICES, MENU.update);
+          await openMenu(candidate, MENU.update);
           return;
         case 'upload_documents':
-          await tell(candidate, copy.SEND_DOCUMENTS);
-          await setState(candidate, { currentStep: MENU.certificate });
+          await openMenu(candidate, MENU.certificate, { body: copy.SEND_DOCUMENTS });
           return;
         case 'delete':
-          await ask(candidate, copy.DELETE_CONFIRM, copy.DELETE_CHOICES, MENU.delete);
+          await openMenu(candidate, MENU.delete);
           return;
         default:
-          await showReturningMenu(candidate);
+          await showMenu(candidate, MENU.returning);
           return;
       }
+
+    case MENU.poster:
+      if (choiceId === 'staff') {
+        await startStaffEnquiry(candidate);
+        return;
+      }
+      await tell(candidate, copy.NOTED);
+      await setState(candidate, { currentStep: undefined });
+      return;
 
     case MENU.jobs:
       // Compatibility for a yes/no jobs prompt sent by an older deployment.
       // Neither answer may initiate a handoff now.
-      await showReturningMenu(candidate);
+      await showMenu(candidate, MENU.returning);
       return;
 
     case MENU.update:
     case MENU.edit: {
       const section = SECTION_BY_MENU_CHOICE[choiceId];
-      if (section) {
-        await startEdit(candidate, section);
-        return;
-      }
-      if (choiceId === 'new_certificate') {
-        await tell(candidate, copy.SEND_CERTIFICATE);
-        await setState(candidate, { currentStep: MENU.certificate });
-        return;
-      }
-      if (choiceId === 'contact') {
-        await tell(candidate, copy.CONTACT_PROMPT);
-        await setState(candidate, { currentStep: MENU.contact });
-        return;
-      }
-      await ask(candidate, copy.UPDATE_PROMPT, copy.UPDATE_CHOICES, MENU.update);
+      if (section) await startEdit(candidate, section);
+      else if (choiceId === 'new_certificate') await openMenu(candidate, MENU.certificate);
+      else if (choiceId === 'contact') await openMenu(candidate, MENU.contact);
+      else await showMenu(candidate, menu);
       return;
     }
 
     case MENU.delete:
-      if (choiceId === 'delete_yes') await deleteProfile(candidate);
-      else {
-        await tell(candidate, copy.DELETE_CANCELLED);
-        await setState(candidate, { currentStep: undefined });
+      if (choiceId === 'delete_yes') {
+        await deleteProfile(candidate);
+        return;
       }
+      // Half-way through a registration, that is where they go back to.
+      if (RESUMABLE_STAGES.has(candidate.stage)) {
+        await continueSession(candidate, copy.DELETE_CANCELLED);
+        return;
+      }
+      await tell(candidate, copy.DELETE_CANCELLED);
+      await setState(candidate, { currentStep: undefined });
       return;
 
-    // §21's reminder and the idle-session prompt offer the same three things,
-    // so they answer to the same code. Only the wording that opened them differs.
+    // §21's reminder and "start again?" offer the same things, so they answer to
+    // the same code. Only the wording that opened them differs.
     case MENU.reminder:
     case MENU.resume:
       switch (choiceId) {
@@ -2425,6 +2757,7 @@ async function handleMenuAnswer(
           await setState(candidate, { status: 'not_interested', currentStep: undefined });
           return;
         default:
+          // `resumeStep` stays: what they write next may well be the answer.
           await tell(candidate, copy.REMINDER_LATER);
           await setState(candidate, { currentStep: undefined });
           return;
@@ -2471,6 +2804,7 @@ function sessionTimedOut(lastInboundAt: Date | undefined, now = new Date()): boo
  * never close this candidate's session again.
  */
 async function reopenSession(candidate: CandidateDoc): Promise<void> {
+  if (candidate.sessionEndedAt === undefined) return;
   await recordsFor(candidate.enquiry).updateOne(
     { _id: candidate._id },
     { $unset: { sessionEndedAt: '' }, $set: { updatedAt: new Date() } },
@@ -2498,7 +2832,7 @@ export const RESTART_UNSETS = [
 ] as const;
 
 /**
- * What "Restart session" resets.
+ * What "Start again" resets.
  *
  * A restart is a fresh session: every question is asked again from the first
  * one, documents included. Answers (`profile`, `fieldMeta`) and document slots
@@ -2522,7 +2856,7 @@ export function restartPatch(candidate: CandidateDoc): Partial<CandidateDoc> {
 }
 
 /**
- * "Restart session" — every question again, from the first one.
+ * "Start again" — every question again, from the first one.
  *
  * `askNextQuestion` recomputes from `STEPS[0]` every time it runs, so emptying
  * the answers and the position *is* the restart.
@@ -2554,85 +2888,53 @@ async function restartRegistration(candidate: CandidateDoc): Promise<void> {
 
   logger.info({ waId: candidate.waId }, 'registration restarted from the first question');
 
-  await tell(candidate, copy.RESTARTED);
-  await askNextQuestion(candidate);
+  await askNextQuestion(candidate, copy.RESTARTED);
 }
 
 /**
- * "Continue session" — back to the exact question that was interrupted.
+ * Back to the exact question that was interrupted, under a line of its own where
+ * there is one.
  *
- * `currentStep` cannot answer this on its own, because by the time the candidate
- * taps Continue it holds the resume menu: the prompt has to occupy the open-step
- * pointer, or their tap would be read as an answer to the question underneath
- * instead of to the prompt. So `askResume` stashes what it displaced and this
- * puts it back.
- *
- * Falls through to the ordinary scheduler whenever the stashed question is no
- * longer a question — it was answered by a document that arrived in the
- * meantime, or a step it depends on changed and `when` now excludes it. That
- * fallback is also what handles a candidate who had no open question at all,
- * which is everyone whose session lapsed between two questions.
+ * That is the open question, or the one the open menu covers (`openMenu`). Falls
+ * through to the ordinary scheduler whenever it is no longer a question — it was
+ * answered by a document that arrived in the meantime, or a step it depends on
+ * changed and `when` now excludes it — and for anybody who had none open.
  */
-async function continueSession(candidate: CandidateDoc): Promise<void> {
+async function continueSession(candidate: CandidateDoc, lead?: Localised): Promise<void> {
   await reopenSession(candidate);
 
-  const stashed = candidate.resumeStep;
-  await setState(candidate, { currentStep: undefined, resumeStep: undefined, unclearCount: 0 });
+  const open = candidate.currentStep;
+  const at = open && !isPseudo(open) ? open : candidate.resumeStep;
 
-  if (stashed) {
-    // A free-text follow-up to an "Other" choice. The base step is satisfied —
-    // they did answer it — so `nextStep` would walk straight past it and the
-    // words they were being asked for would never be collected.
-    if (stashed.endsWith(OTHER_SUFFIX)) {
-      const base = stepById(stashed.slice(0, -OTHER_SUFFIX.length));
-      if (base && (await askForOtherText(candidate, base))) return;
-    } else {
-      const step = stepById(stashed);
-      if (step && (!step.when || step.when(candidate)) && !step.satisfied(candidate)) {
-        await reply(candidate, await renderStep(step, candidate), step.id);
-        await setState(candidate, { currentStep: step.id });
-        return;
-      }
+  if (at?.endsWith(OTHER_SUFFIX)) {
+    // The words behind an "Other" choice. The base step is satisfied — they did
+    // answer it — so `nextStep` would walk straight past it and the words would
+    // never be collected.
+    const base = stepById(at.slice(0, -OTHER_SUFFIX.length));
+    if (base && (await askForOtherText(candidate, base, lead))) {
+      await setState(candidate, { resumeStep: undefined, unclearCount: 0 });
+      return;
     }
   }
 
-  await askNextQuestion(candidate);
-}
-
-/**
- * Pushes a resume or reminder prompt, remembering the question it interrupts.
- *
- * See `continueSession` for why the stash exists. Menus and the `ask:`
- * pseudo-steps are deliberately not stashed: they are prompts rather than flow
- * questions, and restoring one would put the candidate back in front of a menu
- * they walked away from instead of in front of the registration they came for.
- */
-async function askResume(
-  candidate: CandidateDoc,
-  body: Localised,
-  options: Choice[],
-  menu: string,
-  vars?: Record<string, string | undefined>,
-): Promise<void> {
-  const open = candidate.currentStep;
-  if (open && !open.startsWith('menu:') && !open.startsWith('ask:')) {
-    await setState(candidate, { resumeStep: open });
+  const step = at ? stepById(at) : undefined;
+  if (step && (!step.when || step.when(candidate)) && !step.satisfied(candidate)) {
+    await reply(candidate, await renderQuestion(candidate, step, lead), step.id);
+    await setState(candidate, { currentStep: step.id, resumeStep: undefined, unclearCount: 0 });
+    return;
   }
-  await ask(candidate, body, options, menu, vars);
+
+  if (candidate.unclearCount) await setState(candidate, { unclearCount: 0 });
+  await askNextQuestion(candidate, lead);
 }
 
 /**
- * Closes sessions that have gone quiet and tells the candidate, offering the two
- * ways out.
+ * Closes sessions that have gone quiet. Nothing is sent.
  *
- * The message is pushed the moment the session lapses rather than waiting for
- * the candidate to message again — someone who has stopped mid-registration is
- * precisely the person who will not come back on their own. `handleInboundMessage`
- * still carries the same offer for a message that arrives before this sweep
- * reached them, so the behaviour is correct even after a restart or an outage.
- *
- * The session is claimed *before* anything is sent, so a second instance, a
- * restart, or a slow send cannot produce two of these for one lapse.
+ * The close is recorded, so the CRM can see where registrations are left. The
+ * candidate is not told: their place is kept and the question is still on their
+ * screen. Their next message reopens it (`handleInboundTurn`), and §21's one
+ * reminder goes to those who do not send one.
  */
 export async function endIdleSessions(limit = 200): Promise<number> {
   const cutoff = new Date(Date.now() - TUNABLES.sessionTimeoutMinutes * 60_000);
@@ -2657,18 +2959,15 @@ export async function endIdleSessions(limit = 200): Promise<number> {
   let ended = 0;
 
   for (const row of stale) {
-    // The same lock the queue holds. Without it this can land between a
-    // candidate's reply and the answer to it — they would be told the session
-    // ended a second after being asked the next question.
+    // The same lock the queue holds, so a session is never closed in the middle
+    // of a turn.
     //
-    // Caught per candidate, because the lock can now refuse. It is a Redis key
+    // Caught per candidate, because the lock can refuse. It is a Redis key
     // rather than a local map, so a candidate mid-turn on another instance
     // holds it and `withCandidateLock` throws once it has waited its timeout
     // out. Letting that propagate would abandon the rest of this sweep over one
-    // busy candidate — and the one thing a candidate who is actively messaging
-    // does not need is to be told their session went idle. Skipping them is
-    // both the safe answer and the correct one; the next tick will find them if
-    // they really did go quiet.
+    // busy candidate, who has not gone quiet. The next tick will find them if
+    // they really did.
     try {
       ended += await withCandidateLock(row.waId, async () => {
         // Re-read under the lock: they may have replied while we queued behind
@@ -2691,31 +2990,7 @@ export async function endIdleSessions(limit = 200): Promise<number> {
           event: 'session_timed_out',
           detail: `idle at "${candidate.currentStep ?? 'unknown step'}"`,
         });
-
-        // Backfill for records written before a field or document existed — the
-        // render path reads both.
-        candidate.documents = withMissingSlots(candidate.documents);
-        candidate.profile ??= {};
-        candidate.fieldMeta ??= {};
-
-        // Only an approved template may be sent outside the window, and this is
-        // not one. A candidate five minutes idle is comfortably inside it; the
-        // guard is for the backlog a restart sweeps up, where the alternative is
-        // a message Meta rejects for everyone who went quiet yesterday.
-        if ((candidate.windowExpiresAt?.getTime() ?? 0) > Date.now()) {
-          try {
-            await askResume(candidate, copy.SESSION_ENDED, copy.RESUME_CHOICES, MENU.resume);
-          } catch (err) {
-            // The session is closed either way; `handleInboundMessage` still
-            // offers the same choice on their next message.
-            logger.error({ err, waId: candidate.waId }, 'session-ended notice failed to send');
-          }
-        }
-
-        // Closed after the notice, so the sentence telling them the sitting ended
-        // is the last line of that sitting rather than the first of the next.
         await closeOpenSession(candidate.waId);
-
         return 1;
       });
     } catch (err) {
@@ -2726,21 +3001,46 @@ export async function endIdleSessions(limit = 200): Promise<number> {
     }
   }
 
-  if (ended) logger.info({ ended }, 'idle sessions closed and candidates told');
+  if (ended) logger.info({ ended }, 'idle sessions closed');
   return ended;
 }
 
 /* ─────────────────────────────────────────────────────────────────────────────
- * The turn
+ * Taking a message in
  * ───────────────────────────────────────────────────────────────────────────*/
 
-export async function handleInboundMessage(payload: {
+interface InboundPayload {
   waId: string;
   wamid: string;
   profileName?: string;
   /** Which of the agency's numbers it arrived on (`conversation/lines.ts`). */
   phoneNumberId?: string;
-}): Promise<void> {
+  /** Already held back once (`heldForAFile`). */
+  waited?: boolean;
+}
+
+/**
+ * Whether an `unsupported` message needs no answer, or not yet.
+ *
+ * Meta reports one a second or two before some photos. Answered at once, people
+ * were told we could not open what they had sent just as it arrived. So it waits
+ * a moment, and says nothing if a file has come in beside it.
+ */
+async function heldForAFile(payload: InboundPayload, msg: MessageDoc): Promise<boolean> {
+  if (!payload.waited) {
+    await queue.enqueue(
+      'inbound_message',
+      { ...payload, waited: true },
+      { delayMs: TUNABLES.unsupportedWaitSeconds * 1000 },
+    );
+    return true;
+  }
+  if (!(await fileNear(msg, TUNABLES.unsupportedFileSeconds))) return false;
+  logger.info({ waId: payload.waId, wamid: payload.wamid }, 'unsupported message came with a file');
+  return true;
+}
+
+export async function handleInboundMessage(payload: InboundPayload): Promise<void> {
   const msg = await findTurn(payload.wamid, 'inbound');
   if (!msg) {
     logger.warn({ wamid: payload.wamid }, 'inbound job for unknown message');
@@ -2778,6 +3078,8 @@ export async function handleInboundMessage(payload: {
     return;
   }
 
+  if (msg.rawType === 'unsupported' && (await heldForAFile(payload, msg))) return;
+
   const { candidate, created, lineChanged } = await getOrCreateCandidate({
     waId: payload.waId,
     phone: msg.waId,
@@ -2793,10 +3095,8 @@ export async function handleInboundMessage(payload: {
   // `getOrCreateCandidate` — are exactly what "have they been away?" and "did
   // they change number?" are decided from further down. A turn that failed
   // after them (a send Meta refused, a timeout) is run again by the queue, and
-  // the second run used to find a record saying a message had arrived one
-  // second ago on this very line. It skipped "welcome back, continue or start
-  // again?" and read a returning candidate's "Hi" as an answer to whatever
-  // question had been left open — days earlier, on another number.
+  // the second run would find a record saying a message had arrived one second
+  // ago on this very line.
   const retried = candidate.inboundMark?.wamid === payload.wamid;
   const previousInboundAt = retried
     ? candidate.inboundMark!.previousInboundAt ?? undefined
@@ -2842,6 +3142,10 @@ export async function handleInboundMessage(payload: {
       completedAt: undefined,
       deletion: undefined,
       currentStep: undefined,
+      resumeStep: undefined,
+      stepShown: undefined,
+      reasked: undefined,
+      lastTap: undefined,
       reminderSentAt: undefined,
       // Starting over means picking a language again, not inheriting the one
       // attached to a profile that no longer exists.
@@ -2850,6 +3154,8 @@ export async function handleInboundMessage(payload: {
       // atomic welcome filter treats missing/null as unclaimed.
       welcomeTriggeredAt: null,
     });
+    await reopenSession(candidate);
+    await clearListPage(candidate);
   }
 
   /* ---- take delivery of whatever they sent ---- */
@@ -2877,69 +3183,350 @@ export async function handleInboundMessage(payload: {
     return;
   }
 
-  /* ---- reject buttons from a question that has already closed ---- */
+  /* ---- everybody else ---- */
 
-  // WhatsApp keeps old interactive messages tappable in chat history. Meta
-  // includes the id of the outbound message a tap belongs to, so compare that
-  // message's step with the one currently open before interpreting the option
-  // (and before global button commands). A second tap is a strict no-op: the
-  // first answer remains authoritative and the late tap cannot produce another
-  // question, warning bubble, command, or profile write.
-  if (msg.replyId && msg.contextWamid) {
-    const asked = await findTurn(msg.contextWamid, 'outbound');
-    if (asked?.step && asked.step !== candidate.currentStep) {
-      logger.info(
-        {
-          waId: candidate.waId,
-          tapped: msg.replyId,
-          from: asked.step,
-          now: candidate.currentStep,
-        },
-        'ignored a tap on a closed question',
-      );
-      return;
+  const resumable = RESUMABLE_STAGES.has(candidate.stage);
+  const turn: Turn = {
+    msg,
+    text,
+    voiceNoteUnread,
+    unreadable:
+      !text.trim() && !msg.replyId && !voiceNoteUnread && msg.rawType !== 'sticker',
+    // `!= null` rather than `!== undefined` because clearing a field through
+    // `$set` writes BSON null, not absence.
+    returning:
+      movedLine ||
+      (resumable && candidate.sessionEndedAt != null) ||
+      sessionTimedOut(previousInboundAt, now),
+    movedLine,
+    retried,
+  };
+
+  if (candidate.stage === 'NOT_ELIGIBLE') {
+    await answerNotEligible(candidate, turn);
+    return;
+  }
+
+  // Coming back needs no question of its own. An answer is an answer however
+  // long it took, and anything else gets the open question under "welcome back".
+  if (resumable) await reopenSession(candidate);
+
+  if (await leaveOldSummary(candidate, turn)) return;
+  if (await handleLateTap(candidate, turn)) return;
+
+  if (ingested.failed) {
+    const failure = fileFailureCopy(ingested);
+    await tell(candidate, failure.text, failure.vars);
+    return;
+  }
+  if (ingested.docType) {
+    await acknowledgeDocument(candidate, turn, ingested.docType, ingested.joinedBurst);
+    return;
+  }
+
+  await answer(candidate, turn);
+}
+
+/* ─────────────────────────────────────────────────────────────────────────────
+ * Buttons further up the chat
+ *
+ * WhatsApp keeps every button it has ever shown alive. Meta says which message
+ * a tap was on, so a tap on anything but the open question is recognised here,
+ * before it can be read as an answer to that question.
+ * ───────────────────────────────────────────────────────────────────────────*/
+
+/** Two taps on the same button this close together are one tap. */
+const SAME_TAP_MS = 2 * 60_000;
+
+/** Asked before anything about a person may be recorded (§4). */
+const OPENING_STEPS: ReadonlySet<string> = new Set([
+  'entry',
+  'language',
+  'language_other',
+  'consent',
+]);
+
+/** Whether a document is still with the extractor. The next question follows it. */
+function beingRead(candidate: CandidateDoc, step: FlowStep | undefined): boolean {
+  const slot = step?.document ? candidate.documents?.[step.document] : undefined;
+  return (
+    slot?.status === 'ocr_queued' &&
+    Date.now() - new Date(slot.updatedAt).getTime() < TUNABLES.uploadAckQuietSeconds * 1000
+  );
+}
+
+/** Puts whatever is open back on their screen: the menu, the question, or the place they left. */
+async function showOpen(candidate: CandidateDoc, lead?: Localised): Promise<void> {
+  const open = candidate.currentStep ?? '';
+  if (isPseudo(open)) await showMenu(candidate, open, { lead });
+  else if (!open && candidate.stage === 'REGISTRATION_COMPLETED') {
+    await showMenu(candidate, MENU.returning, { lead });
+  } else await continueSession(candidate, lead);
+}
+
+async function repeatOpen(candidate: CandidateDoc, turn: Turn, reason: Reason): Promise<void> {
+  if (candidate.stage === 'B2B_COMPLETED' && !candidate.currentStep) {
+    await answerSubmitted(candidate, turn);
+    return;
+  }
+  const open =
+    candidate.currentStep ??
+    (candidate.stage === 'REGISTRATION_COMPLETED' ? MENU.returning : nextStep(candidate)?.id);
+  if (!open) return;
+  await sayOnce(candidate, turn, open, reason, () =>
+    showOpen(candidate, leadFor(candidate, turn, open, reason)),
+  );
+}
+
+/** Answers a tap that changes nothing with what is open, unless that is already in view. */
+async function remind(candidate: CandidateDoc, turn: Turn): Promise<void> {
+  const open = candidate.currentStep;
+  const inView = open
+    ? justShown(candidate, open) || beingRead(candidate, stepById(open))
+    : Date.now() - (candidate.lastOutboundAt?.getTime() ?? 0) <
+      TUNABLES.repeatQuietMinutes * 60_000;
+  if (!inView) await repeatOpen(candidate, turn, 'late');
+}
+
+/** Whether a question further up the chat still wants an answer. */
+function stillWaiting(candidate: CandidateDoc, step: FlowStep): boolean {
+  if (step.when && !step.when(candidate)) return false;
+  if ((candidate.editQueue ?? []).includes(step.id)) return true;
+  if (candidate.stage === 'REGISTRATION_COMPLETED' || step.satisfied(candidate)) return false;
+  if (!stepsFor(candidate).includes(step)) return false;
+
+  const next = nextStep(candidate);
+  return next === step || !next || !OPENING_STEPS.has(next.id);
+}
+
+/**
+ * Deals with a tap on an earlier message. False when the tap should be read like
+ * any other reply, because it was on the open question or reopened its own.
+ */
+async function handleLateTap(candidate: CandidateDoc, turn: Turn): Promise<boolean> {
+  const { msg } = turn;
+  if (!msg.replyId) return false;
+
+  const before = candidate.lastTap;
+  if (!turn.retried) {
+    const now = new Date();
+    await setState(candidate, {
+      lastTap: {
+        wamid: msg.wamid ?? '',
+        ...(msg.contextWamid ? { contextWamid: msg.contextWamid } : {}),
+        replyId: msg.replyId,
+        at: now,
+      },
+    });
+    if (
+      before?.contextWamid &&
+      before.contextWamid === msg.contextWamid &&
+      before.replyId === msg.replyId &&
+      now.getTime() - before.at.getTime() < SAME_TAP_MS &&
+      (candidate.lastOutboundAt?.getTime() ?? 0) >= before.at.getTime()
+    ) {
+      logger.info({ waId: candidate.waId, tapped: msg.replyId }, 'the same button tapped twice');
+      return true;
     }
   }
 
-  /* ---- commands that work anywhere (§22, §23, §24) ---- */
+  const asked = msg.contextWamid ? await findTurn(msg.contextWamid, 'outbound') : undefined;
+  if (!asked?.step || asked.step === candidate.currentStep) return false;
+
+  logger.info(
+    { waId: candidate.waId, tapped: msg.replyId, from: asked.step, now: candidate.currentStep },
+    'a button on an earlier message was tapped',
+  );
+  return isPseudo(asked.step)
+    ? lateMenuTap(candidate, turn, asked.step, msg.replyId)
+    : lateAnswer(candidate, turn, asked.step, msg.replyId);
+}
+
+/** A tap on a question that is not the open one. */
+async function lateAnswer(
+  candidate: CandidateDoc,
+  turn: Turn,
+  stepId: string,
+  tapped: string,
+): Promise<boolean> {
+  const step = stepById(stepId);
+  const registered = candidate.stage === 'REGISTRATION_COMPLETED';
+  const b2b = candidate.enquiry === 'b2b';
+
+  if (stepId === 'confirm') {
+    if (registered && tapped === 'edit') {
+      await openMenu(candidate, MENU.update);
+      return true;
+    }
+    // Never with an edit half done: the summary above is not what is on record.
+    if (nextStep(candidate)?.id === 'confirm') {
+      await setState(candidate, { currentStep: 'confirm', resumeStep: undefined });
+      return false;
+    }
+  } else if (stepId === 'entry' && step && !b2b) {
+    // The welcome stays a way to get to each of these things, at any time.
+    if (tapped === 'other') {
+      await openMenu(candidate, MENU.other);
+      return true;
+    }
+    if (tapped === 'track') {
+      await startTracking(candidate);
+      return true;
+    }
+    if (!registered && (!step.satisfied(candidate) || candidate.enquiry !== 'apply')) {
+      await takeAnswer(candidate, turn, step, {
+        kind: 'matched',
+        ids: [tapped],
+        raw: turn.text || tapped,
+      });
+      return true;
+    }
+  } else if (stepId === 'language' && candidate.languageChosen) {
+    const named = step?.choices?.some((c) => c.id === tapped) && tapped !== candidate.language;
+    if (named && tapped !== 'other') {
+      await setState(candidate, { language: tapped as Language });
+      await showOpen(candidate);
+      return true;
+    }
+    if (named && !registered && !b2b) {
+      await setState(candidate, { language: 'other', languageOther: undefined });
+      await askNextQuestion(candidate);
+      return true;
+    }
+  } else if (stepId === 'consent' && tapped === 'no' && candidate.consent?.given) {
+    await openMenu(candidate, MENU.delete);
+    return true;
+  } else if (step && stillWaiting(candidate, step)) {
+    await setState(candidate, { currentStep: step.id, resumeStep: undefined });
+    return false;
+  }
+
+  await remind(candidate, turn);
+  return true;
+}
+
+/** A tap on a menu that is not the open one. */
+async function lateMenuTap(
+  candidate: CandidateDoc,
+  turn: Turn,
+  menu: string,
+  tapped: string,
+): Promise<boolean> {
+  const registered = candidate.stage === 'REGISTRATION_COMPLETED';
+
+  switch (menu) {
+    case MENU.delete:
+      // Asked again rather than done: the question is no longer in front of them.
+      if (tapped === 'delete_yes') await openMenu(candidate, MENU.delete);
+      return true;
+
+    case MENU.other:
+      if (candidate.stage === 'B2B_COMPLETED') break;
+      if (tapped === 'staff') {
+        if (candidate.enquiry === 'staff' && !candidate.completedAt) break;
+        await startStaffEnquiry(candidate);
+        return true;
+      }
+      if (candidate.enquiry === 'b2b') break;
+      // Half-way through a registration it is worth a second tap: it would leave
+      // everything they have answered behind.
+      if (candidate.consent?.given) await openMenu(candidate, MENU.other);
+      else await startB2bEnquiry(candidate);
+      return true;
+
+    case MENU.returning:
+    case MENU.update:
+    case MENU.edit:
+      // Old menus go on working for anybody with a profile to use them on.
+      if (!candidate.consent?.given) break;
+      await handleMenuAnswer(candidate, menu, tapped);
+      return true;
+
+    case MENU.reminder:
+    case MENU.resume:
+      if (tapped === 'later') return true;
+      // After a "later", there is nothing on their screen to point back to.
+      if (tapped === 'continue' && !candidate.currentStep && !registered) {
+        await continueSession(candidate);
+        return true;
+      }
+      // It clears every answer, so an old button only brings the question back.
+      if (tapped === 'restart' && RESUMABLE_STAGES.has(candidate.stage)) {
+        await openMenu(candidate, MENU.resume);
+        return true;
+      }
+      break;
+
+    case MENU.trackId:
+      if (tapped !== copy.CHOICE_FORGOT_ID.id || !registered) break;
+      await startForgotIdLookup(candidate);
+      return true;
+  }
+
+  await remind(candidate, turn);
+  return true;
+}
+
+/**
+ * Frees a registered candidate who is still at the summary.
+ *
+ * An update used to end there, at a question already answered by their being
+ * registered, so nothing they tapped had any effect. Returns true when their
+ * reply to it is dealt with.
+ */
+async function leaveOldSummary(candidate: CandidateDoc, turn: Turn): Promise<boolean> {
+  if (candidate.stage !== 'REGISTRATION_COMPLETED' || candidate.currentStep !== 'confirm') {
+    return false;
+  }
+  await setState(candidate, { currentStep: undefined, resumeStep: undefined, editQueue: [] });
+
+  const { msg, text } = turn;
+  if (msg.replyId ? msg.replyId !== 'correct' : !saysYes(text)) return false;
+  await tell(candidate, copy.UPDATE_SAVED);
+  return true;
+}
+
+/* ─────────────────────────────────────────────────────────────────────────────
+ * Answering
+ * ───────────────────────────────────────────────────────────────────────────*/
+
+/** The steps that check who is asking about an application. */
+const TRACKING: ReadonlySet<string> = new Set<string>([
+  MENU.trackId,
+  MENU.trackDob,
+  MENU.forgotMobile,
+  MENU.forgotDob,
+]);
+
+/** Reads a message against whatever is open, and replies where there is something to say. */
+async function answer(candidate: CandidateDoc, turn: Turn): Promise<void> {
+  const { msg, text } = turn;
+  const typed = msg.replyId ? '' : text;
+  const open = candidate.currentStep ?? '';
+  const registered = candidate.stage === 'REGISTRATION_COMPLETED';
+  const resumable = RESUMABLE_STAGES.has(candidate.stage);
+
+  /* ---- what works anywhere (§22, §23, §24) ---- */
 
   const command = detectGlobalCommand(text, msg.replyId);
 
   if (command === 'delete') {
-    await ask(candidate, copy.DELETE_CONFIRM, copy.DELETE_CHOICES, MENU.delete);
-    return;
-  }
-  // India-only eligibility is terminal. The deletion menu remains available
-  // for privacy, but registration, updates, handoff and new file storage stop.
-  if (candidate.stage === 'NOT_ELIGIBLE') {
-    if (candidate.currentStep === MENU.delete) {
-      const menu = pseudoStep(MENU.delete);
-      const options = MENU_CHOICES[MENU.delete] ?? [];
-      const interpretation = await interpret({
-        step: menu,
-        choices: options,
-        text,
-        replyId: msg.replyId,
-      });
-      if (interpretation.kind === 'matched') {
-        await handleMenuAnswer(candidate, MENU.delete, interpretation.ids[0]!);
-      } else {
-        await ask(candidate, copy.DELETE_CONFIRM, copy.DELETE_CHOICES, MENU.delete);
-      }
-    } else {
-      logger.info({ waId: candidate.waId }, 'inbound ignored: candidate is not eligible');
-    }
-    return;
-  }
-  if (command === 'staff') {
-    // Typing a request is not itself a handoff. The user must select the one
-    // current staff option, which exists only inside Other.
-    await ask(candidate, copy.OTHER_PROMPT, copy.OTHER_CHOICES, MENU.other);
+    await openMenu(candidate, MENU.delete);
     return;
   }
   // Not offered before consent — there is nothing recorded yet to update.
   if (command === 'update' && candidate.consent?.given) {
-    await ask(candidate, copy.UPDATE_PROMPT, copy.UPDATE_CHOICES, MENU.update);
+    await openMenu(candidate, MENU.update);
+    return;
+  }
+  if (candidate.stage === 'B2B_COMPLETED' && !open) {
+    await answerSubmitted(candidate, turn);
+    return;
+  }
+  // Typing a request is not itself a handoff. They select the one staff option,
+  // which is in the Other menu; with that menu open the words select it.
+  if (command === 'staff' && open !== MENU.other) {
+    await openMenu(candidate, MENU.other);
     return;
   }
 
@@ -2951,290 +3538,123 @@ export async function handleInboundMessage(payload: {
     await lookUpApplication(candidate, text);
     return;
   }
-
-  /* ---- a registered candidate coming back (§20) ---- */
-
-  if (candidate.stage === 'REGISTRATION_COMPLETED' && !candidate.currentStep) {
-    if (ingested.failed) {
-      const failure = fileFailureCopy(ingested);
-      await tell(candidate, failure.text, failure.vars);
-      return;
-    }
-    if (ingested.docType) {
-      await acknowledgeDocument(candidate, ingested.docType, ingested.joinedBurst);
-      return;
-    }
-    await showReturningMenu(candidate);
+  if (registered && !TRACKING.has(open) && asksForStatus(typed)) {
+    await startTracking(candidate);
     return;
   }
-
-  /* ---- a file arrived ---- */
-
-  if (ingested.failed) {
-    const failure = fileFailureCopy(ingested);
-    await tell(candidate, failure.text, failure.vars);
-    return;
-  }
-  if (ingested.docType) {
-    await acknowledgeDocument(candidate, ingested.docType, ingested.joinedBurst);
-    return;
-  }
-
-  /* ---- the candidate moved to another bot number ---- */
-
-  // Progress belongs to the candidate, not to one of the agency's sending
-  // numbers. Moving to another number therefore keeps every saved answer but
-  // never treats the first message in the new chat as an answer to the old
-  // chat's open question. Offer the choice explicitly, even when the old
-  // session has not timed out. `getOrCreateCandidate` has already changed the
-  // active sending identity, so this prompt leaves from the number they just
-  // messaged rather than appearing back in the previous thread.
-  if (movedLine && RESUMABLE_STAGES.has(candidate.stage)) {
-    const name = candidate.profile?.fullName ?? candidate.profileName ?? '';
-    await askResume(candidate, copy.RESUME_PROMPT, copy.RESUME_CHOICES, MENU.resume, {
-      name: name ? `, ${name}` : '',
-    });
-    return;
-  }
-
-  /* ---- the session they were in has expired ---- */
-
-  // The sweep normally gets here first and has already pushed the same choice —
-  // in which case `currentStep` is the resume menu and this is skipped. This is
-  // the path for a message that beats the sweep to it, or arrives after a
-  // restart or an outage stopped it running at all.
-  // Only reached for a message that is not a file: someone sending a document
-  // knows exactly what they are doing and should not be asked whether they want
-  // to start again.
-  // The `currentStep` guard is what stops this answering itself: once the
-  // prompt is on screen it is an ordinary open menu, handled below.
-  // `!= null` rather than `!== undefined` because clearing a field through
-  // `$set` writes BSON null, not absence.
   if (
-    candidate.currentStep !== MENU.resume &&
-    RESUMABLE_STAGES.has(candidate.stage) &&
-    (candidate.sessionEndedAt != null || sessionTimedOut(previousInboundAt, now))
+    resumable &&
+    open !== MENU.resume &&
+    open !== MENU.reminder &&
+    RESTART_WORDS.test(typed)
   ) {
-    const name = candidate.profile?.fullName ?? candidate.profileName ?? '';
-    await askResume(candidate, copy.RESUME_PROMPT, copy.RESUME_CHOICES, MENU.resume, {
-      name: name ? `, ${name}` : '',
-    });
+    await openMenu(candidate, MENU.resume);
     return;
   }
 
-  const current = candidate.currentStep ?? '';
+  /* ---- writing to another of the agency's numbers ---- */
 
-  // A message with nothing in it the bot can read: a sticker, a contact card, a
-  // location pin, a view-once photo or anything else Meta delivers as
-  // `unsupported`. Files were dealt with above and a tap carries its option id,
-  // so what is left with no text is one of these.
-  //
-  // It is not an answer, and it is not a *wrong* answer either. It used to go
-  // to the interpreter as an empty reply, come back `unclear`, and be counted —
-  // "That does not answer this question. Please read it once more and reply.",
-  // said to somebody whose message we could not open. Every branch below that
-  // would have scored it says what the problem actually is instead.
-  const unreadable = !text.trim() && !msg.replyId && !voiceNoteUnread;
-
-  /* ---- waiting for something that is not a flow answer ---- */
-
-  if (current === MENU.contact) {
-    if (text.trim()) {
-      const value = text.trim();
-      const write = buildProfileWrite(
-        candidate,
-        value.includes('@') ? { email: value } : { alternateNumber: value },
-        { source: 'chat', raw: value, overwrite: true },
-      );
-      await recordsFor(candidate.enquiry).updateOne(
-        { _id: candidate._id },
-        {
-          $set: { ...write.set, updatedAt: new Date() },
-          $push: { history: { $each: write.changes } },
-        },
-      );
-      await tell(candidate, copy.UPDATE_SAVED);
-      await setState(candidate, { currentStep: undefined });
-      return;
-    }
-    await tell(candidate, voiceNoteUnread ? copy.VOICE_NOT_UNDERSTOOD : copy.CONTACT_PROMPT);
+  // Progress belongs to the candidate, not to one of the sending numbers. The
+  // open question is in the other chat though, so it is asked here as well, and
+  // their first words are never taken as the answer to it.
+  if (turn.movedLine && resumable && !msg.replyId) {
+    if (turn.retried && open && (await shownSince(msg, open))) return;
+    await continueSession(candidate, copy.WELCOME_BACK);
     return;
   }
 
-  if (current === MENU.trackId) {
-    // The row offered after two misses. Checked before the text below, because
-    // a tap arrives carrying its title, and "Forgot my ID" is not an id.
-    if (msg.replyId === copy.CHOICE_FORGOT_ID.id || FORGOT_ID_WORDS.test(text)) {
-      await startForgotIdLookup(candidate);
-      return;
-    }
-    if (!text.trim()) {
-      await tell(candidate, voiceNoteUnread ? copy.VOICE_NOT_UNDERSTOOD : copy.TRACK_ASK_ID);
-      return;
-    }
-    await lookUpApplication(candidate, text.trim());
-    return;
+  /* ---- what is open ---- */
+
+  if (registered && (!open || open === MENU.returning)) {
+    await answerRegistered(candidate, turn);
+  } else if (isPseudo(open)) {
+    await answerMenu(candidate, turn, open);
+  } else if (open.endsWith(OTHER_SUFFIX)) {
+    await answerOther(candidate, turn, open);
+  } else {
+    const step = stepById(open);
+    if (step) await answerQuestion(candidate, turn, step);
+    else await answerIdle(candidate, turn);
   }
+}
 
-  if (current === MENU.forgotMobile) {
-    if (!text.trim()) {
-      await tell(
-        candidate,
-        voiceNoteUnread ? copy.VOICE_NOT_UNDERSTOOD : copy.TRACK_FORGOT_ASK_MOBILE,
-      );
-      return;
-    }
-    await receiveForgotMobile(candidate, text.trim());
-    return;
+/** What a message means at one question or menu. */
+async function readReply(
+  turn: Turn,
+  step: FlowStep,
+  options: Choice[],
+): Promise<Interpretation> {
+  const { msg, text } = turn;
+  const said: Interpretation =
+    msg.rawType === 'sticker' && !text.trim()
+      ? { kind: 'courtesy', raw: '' }
+      : await interpret({ step, choices: options, text, replyId: msg.replyId });
+
+  // "Ok" from somebody who has been away is them coming back, not small talk.
+  return said.kind === 'courtesy' && turn.returning && (!text.trim() || onlyAgrees(text))
+    ? { kind: 'greeting', raw: said.raw }
+    : said;
+}
+
+/**
+ * An approved answer to what somebody asked, where there is one.
+ *
+ * §27 survives this: `faq.ts` writes only from the approved list and its output
+ * is guard-checked, so no promise about a salary, a visa or a selection can
+ * reach a candidate. With strict replies on, the model writes a sentence of its
+ * own only about a remark on the question we asked.
+ */
+async function answerFor(
+  candidate: CandidateDoc,
+  said: { kind: Interpretation['kind']; raw: string },
+  question: string,
+  options: Choice[],
+  context?: string,
+): Promise<RespondOutcome> {
+  const { language, languageOther } = candidate;
+
+  if (said.kind === 'unrelated') {
+    const approved = await answerFromFaq({ question: said.raw, language, languageOther });
+    if (approved.kind !== 'no_answer') return approved;
   }
+  if (TUNABLES.strictReplies && said.kind !== 'related') return { kind: 'no_answer' };
 
-  if (current === MENU.forgotDob) {
-    if (!text.trim()) {
-      await tell(
-        candidate,
-        voiceNoteUnread ? copy.VOICE_NOT_UNDERSTOOD : copy.TRACK_FORGOT_ASK_DOB,
-      );
-      return;
-    }
-    await verifyForgotIdentity(candidate, text.trim());
-    return;
-  }
+  return respondInContext({
+    question,
+    options: options.map((o) => o.label.en),
+    context,
+    message: said.raw,
+    language,
+    languageOther,
+  });
+}
 
-  if (current === MENU.trackDob) {
-    if (!text.trim()) {
-      await tell(candidate, voiceNoteUnread ? copy.VOICE_NOT_UNDERSTOOD : copy.TRACK_ASK_DOB);
-      return;
-    }
-    await verifyTrackingDob(candidate, text.trim());
-    return;
-  }
+/* ---- a question of the flow ---- */
 
-  if (current === MENU.certificate) {
-    // Waiting for a file. Anything else is a nudge, not an answer.
-    await tell(candidate, copy.SEND_CERTIFICATE);
-    return;
-  }
+/** Something that can be recorded, as opposed to everything else a reply can be. */
+type Answered = Extract<Interpretation, { kind: 'matched' | 'value' | 'structured' }>;
 
-  if (current.endsWith(OTHER_SUFFIX)) {
-    const step = stepById(current.slice(0, -OTHER_SUFFIX.length));
-    if (step) {
-      if (!text.trim()) {
-        await tell(
-          candidate,
-          voiceNoteUnread ? copy.VOICE_NOT_UNDERSTOOD : copy.UNSUPPORTED_MESSAGE,
-        );
-        return;
-      }
-      await appendOtherAnswer(candidate, step, text.trim());
-      await setState(candidate, { currentStep: step.id, unclearCount: 0 });
-      await drainEditQueue(candidate, step.id);
-      await askNextQuestion(candidate);
-      return;
-    }
-  }
+const isAnswer = (said: Interpretation): said is Answered =>
+  said.kind === 'matched' || said.kind === 'value' || said.kind === 'structured';
 
-  /* ---- a menu is open ---- */
+/**
+ * A step that takes a file and shows nothing to tap. Words get what it needs
+ * rather than "that is not an answer" — where "later" and "I do not have it" are
+ * accepted, because `DOCUMENT_NEEDS_FILE` offers both by name.
+ */
+function wantsFileOnly(step: FlowStep): boolean {
+  return (
+    step.input === 'document' &&
+    !(step.choices?.length ?? 0) &&
+    ['later', 'dont_have'].every((id) => (step.hiddenChoices ?? []).some((c) => c.id === id))
+  );
+}
 
-  if (current.startsWith('menu:')) {
-    const menu = pseudoStep(current);
-    const options = MENU_CHOICES[current] ?? [];
-
-    // Nothing to read, so nothing to interpret: say so and put the menu back.
-    if (unreadable) {
-      const shape = await renderChoices(menu.prompt, options, candidate);
-      const lead = (await renderMessage(copy.UNSUPPORTED_MESSAGE, candidate)).body;
-      await reply(candidate, { ...shape, body: `${lead}\n\n${shape.body}` }, current);
-      return;
-    }
-
-    const interpretation = await interpret({ step: menu, choices: options, text, replyId: msg.replyId });
-
-    if (interpretation.kind === 'matched') {
-      await handleMenuAnswer(candidate, current, interpretation.ids[0]!);
-      return;
-    }
-
-    // "Hi" at a menu is hello, not a choice they got wrong.
-    if (interpretation.kind === 'greeting') {
-      const shape = await renderChoices(menu.prompt, options, candidate);
-      const lead = (await renderMessage(copy.GREETING_CONTINUE, candidate)).body;
-      await reply(candidate, { ...shape, body: `${lead}\n\n${shape.body}` }, current);
-      return;
-    }
-    if (interpretation.kind === 'staff') {
-      await ask(candidate, copy.OTHER_PROMPT, copy.OTHER_CHOICES, MENU.other);
-      return;
-    }
-
-    // The model could not be reached. Put the menu back and say why, rather
-    // than telling them their tap was unusable.
-    if (interpretation.kind === 'unavailable') {
-      const shape = await renderChoices(menu.prompt, options, candidate);
-      const lead = (await renderMessage(copy.BUSY_TRY_AGAIN, candidate)).body;
-      await reply(candidate, { ...shape, body: `${lead}\n\n${shape.body}` }, current);
-      return;
-    }
-
-    // A question asked at a menu is still a question, and a remark about the
-    // menu is still a remark. Both are answered here as well as in the flow —
-    // otherwise "is there any fee?" is met with "sorry, I could not use that as
-    // an answer" purely because of where in the conversation it landed.
-    let answer: string | undefined;
-    if (interpretation.kind === 'unrelated') {
-      const answered = await answerFromFaq({
-        question: interpretation.raw,
-        language: candidate.language,
-        languageOther: candidate.languageOther,
-      });
-      if (answered.kind === 'staff') {
-        await ask(candidate, copy.OTHER_PROMPT, copy.OTHER_CHOICES, MENU.other);
-        return;
-      }
-      if (answered.kind === 'answered') answer = answered.text;
-    } else if (interpretation.kind === 'related') {
-      const replied = await respondInContext({
-        question: menu.prompt.en,
-        options: options.map((o) => o.label.en),
-        message: interpretation.raw,
-        language: candidate.language,
-        languageOther: candidate.languageOther,
-      });
-      if (replied.kind === 'staff') {
-        await ask(candidate, copy.OTHER_PROMPT, copy.OTHER_CHOICES, MENU.other);
-        return;
-      }
-      if (replied.kind === 'answered') answer = replied.text;
-    }
-
-    // Same rule as a flow question: one message carrying both the lead line and
-    // the menu, not two bubbles for one event.
-    // A question we had no approved answer for was still a readable question:
-    // "I cannot answer that here", not "I could not use that as an answer".
-    const lead =
-      answer ??
-      (
-        await renderMessage(
-          voiceNoteUnread
-            ? copy.VOICE_NOT_UNDERSTOOD
-            : interpretation.kind === 'unrelated'
-              ? copy.OUT_OF_SCOPE
-              : copy.UNCLEAR,
-          candidate,
-        )
-      ).body;
-    const shape = await renderChoices(menu.prompt, options, candidate);
-    await reply(candidate, { ...shape, body: `${lead}\n\n${shape.body}` }, current);
-    return;
-  }
-
-  /* ---- the question we actually asked ---- */
-
-  const step = (current ? stepById(current) : undefined) ?? nextStep(candidate);
-  if (!step) {
-    await askNextQuestion(candidate);
-    return;
-  }
-
+async function answerQuestion(
+  candidate: CandidateDoc,
+  turn: Turn,
+  step: FlowStep,
+): Promise<void> {
   // A deployed flow change or a corrected job can leave `currentStep` pointing
   // at a specialist question that no longer applies. Never accept an answer to
   // it; resume from the first currently valid question instead.
@@ -3247,402 +3667,671 @@ export async function handleInboundMessage(payload: {
     return;
   }
 
-  // An answered question stays answered.
-  //
-  // `currentStep` is a pointer, and pointers go stale: a restart between the
-  // answer being written and the next question being asked, a redelivery, a tap
-  // on a message from before the answer landed. Each of those arrives here
-  // pointing at a step whose answer is already on the record — and
-  // `recordAnswer` would write over it, because `buildProfileWrite` only refuses
-  // a *weaker* source, so a second reply from chat replaces the first without
-  // anything noticing.
-  //
-  // The lock is on the step rather than the field, because one field can hold
-  // many answers: every question in a trade pack writes into `tradeAnswers`, so
-  // locking that field would silently drop the second question of every pack.
-  //
-  // An edit is exempt, and barely needs to be: `startEdit` clears the section's
-  // fields first, so those steps are genuinely unanswered by the time they are
-  // re-asked. The `editQueue` check is belt and braces around that.
+  // An answered question stays answered: `recordAnswer` would write over it. An
+  // edit is the exception, and the queue is what says so.
   if (!(candidate.editQueue ?? []).includes(step.id) && step.satisfied(candidate)) {
-    logger.info(
-      { waId: candidate.waId, step: step.id, tapped: msg.replyId },
-      'ignored a reply to a question that is already answered',
-    );
-    // A repeated tap is deliberately silent. WhatsApp cannot disable a button
-    // already in chat history, but the backend can make it inert; replying here
-    // used to make one late tap send the next question a second time. Typed
-    // words still get a useful retry because they may be an attempted answer.
-    if (msg.replyId) return;
-    // Not "Sorry, I could not use that as an answer". Nothing was wrong with
-    // what they wrote — the question it arrived at had already been settled (a
-    // document the flow stopped waiting for, most often), so there was nothing
-    // for it to answer. They get the question that *is* open, introduced as
-    // exactly that.
-    await askNextQuestion(
-      candidate,
-      unreadable
-        ? copy.UNSUPPORTED_MESSAGE
-        : voiceNoteUnread
-          ? copy.VOICE_NOT_UNDERSTOOD
-          : copy.CONTINUE_BELOW,
-    );
+    await answerSettled(candidate, turn, step);
     return;
   }
 
-  if (voiceNoteUnread) {
-    await reply(
-      candidate,
-      await renderRetry(step, candidate, copy.VOICE_NOT_UNDERSTOOD),
-      step.id,
-    );
+  if (turn.voiceNoteUnread || turn.unreadable) {
+    await repeatQuestion(candidate, step, turn, turn.voiceNoteUnread ? 'voice' : 'unreadable');
     return;
   }
 
-  // Nothing to read. Not interpreted, not counted: the question goes back with
-  // one line saying what kind of message will work.
-  if (unreadable) {
-    await reply(candidate, await renderRetry(step, candidate, copy.UNSUPPORTED_MESSAGE), step.id);
+  const options = acceptedChoices(step, candidate);
+  const said = await readReply(turn, step, options);
+
+  if (!isAnswer(said)) {
+    await react(candidate, turn, step, options, said);
     return;
   }
 
-  // What a step that wants a file says to words that are not a file. Only for
-  // the steps that offer nothing to tap — the CV question has its own buttons
-  // and its own replies — and only where "later" and "I do not have it" really
-  // are accepted, because `DOCUMENT_NEEDS_FILE` offers both by name.
-  const wantsFileOnly =
-    step.input === 'document' &&
-    !(step.choices?.length ?? 0) &&
-    ['later', 'dont_have'].every((id) => (step.hiddenChoices ?? []).some((c) => c.id === id));
-
-  const interpretation = await interpret({
-    step,
-    choices: acceptedChoices(step, candidate),
-    text,
-    replyId: msg.replyId,
-  });
-
-  // Back/More are navigation, not profile answers. They are ordinary rows so
-  // tapping their id, typing their label, or replying with their row number all
-  // resolve through the same interpreter path. Only this branch consumes them.
-  if (interpretation.kind === 'matched') {
-    const page = listPageTarget(step.id, interpretation.ids);
+  if (said.kind === 'matched') {
+    // Back/More are navigation, not profile answers. They are ordinary rows so
+    // tapping their id, typing their label, or replying with their row number all
+    // resolve through the same interpreter path. Only this branch consumes them.
+    const page = listPageTarget(step.id, said.ids);
     if (page) {
       await setState(candidate, { listPage: page, unclearCount: 0 });
       await reply(candidate, await renderStep(step, candidate), step.id);
       return;
     }
+
+    // "Yes", "yes sir": the second was written before this question went up. So
+    // is a "2" that would now pick a row they have not seen.
+    const short = !!mannersOf(turn.text) || /^\s*\d+\s*$/.test(turn.text);
+    if (!turn.msg.replyId && short && (await askedSince(turn.msg, step.id))) {
+      logger.info({ waId: candidate.waId, step: step.id }, 'written before this question went up');
+      return;
+    }
   }
 
-  switch (interpretation.kind) {
-    case 'staff':
-      await ask(candidate, copy.OTHER_PROMPT, copy.OTHER_CHOICES, MENU.other);
+  await takeAnswer(candidate, turn, step, said);
+}
+
+/** Replies that answer nothing. The question stays open under all of them. */
+async function react(
+  candidate: CandidateDoc,
+  turn: Turn,
+  step: FlowStep,
+  options: Choice[],
+  said: Exclude<Interpretation, Answered>,
+): Promise<void> {
+  switch (said.kind) {
+    case 'courtesy':
       return;
 
     case 'greeting':
-      // Hello is not an answer and not a failed one. Nothing is recorded,
-      // `unclearCount` is untouched, and the question comes back under a
-      // greeting rather than under an apology for not understanding them.
-      await reply(candidate, await renderRetry(step, candidate, copy.GREETING_CONTINUE), step.id);
+      // The welcome has just said hello.
+      if (step.id === 'entry' && justShown(candidate, step.id)) return;
+      await repeatQuestion(candidate, step, turn, 'greeting');
+      return;
+
+    case 'nudge':
+      await repeatQuestion(candidate, step, turn, 'nudge');
       return;
 
     case 'unavailable':
-      // Not an answer, and explicitly not a reply we could not read. Nothing is
-      // recorded, `unclearCount` is untouched, and the same question goes back —
-      // so a throttled minute costs the candidate one repeated message rather
-      // than their place in the queue and a handover to staff.
-      await reply(candidate, await renderRetry(step, candidate, copy.BUSY_TRY_AGAIN), step.id);
+      // Not a reply we could not use: the model could not be asked at all.
+      await repeatQuestion(candidate, step, turn, 'busy');
+      return;
+
+    case 'staff':
+      await openMenu(candidate, MENU.other);
       return;
 
     case 'command':
-      await ask(
-        candidate,
-        interpretation.command === 'delete' ? copy.DELETE_CONFIRM : copy.UPDATE_PROMPT,
-        interpretation.command === 'delete' ? copy.DELETE_CHOICES : copy.UPDATE_CHOICES,
-        interpretation.command === 'delete' ? MENU.delete : MENU.update,
-      );
+      if (said.command === 'delete') await openMenu(candidate, MENU.delete);
+      else if (candidate.consent?.given) await openMenu(candidate, MENU.update);
+      else await repeatQuestion(candidate, step, turn, 'nudge');
       return;
 
-    case 'related': {
-      // They engaged with the question without answering it — asked what an
-      // option means, described a condition, queried the question itself.
-      // Re-asking it with "I could not use that as an answer" on top is a lie:
-      // it was a usable message, just not an answer, and it deserves a reply.
-      const replied = await respondInContext({
-        question: step.prompt.en,
-        options: acceptedChoices(step, candidate).map((c) => c.label.en),
-        context: step.expects?.context,
-        message: interpretation.raw,
-        language: candidate.language,
-        languageOther: candidate.languageOther,
-      });
-
-      if (replied.kind === 'staff') {
-        await ask(candidate, copy.OTHER_PROMPT, copy.OTHER_CHOICES, MENU.other);
-        return;
-      }
-
-      if (replied.kind === 'answered') {
-        // The question goes back underneath, unchanged, so replying to them
-        // never costs them their place in the flow.
-        await reply(candidate, await renderRetry(step, candidate, replied.text), step.id);
-        return;
-      }
-
-      // Nothing safe to say. Not counted as a reply we could not read — we read
-      // it fine — so this cannot walk the candidate towards a handoff.
-      await reply(
+    default: {
+      const answered = await answerFor(
         candidate,
-        await renderRetry(
-          step,
-          candidate,
-          wantsFileOnly ? copy.DOCUMENT_NEEDS_FILE : copy.UNCLEAR,
-        ),
-        step.id,
+        said,
+        step.prompt.en,
+        options,
+        step.expects?.context,
       );
-      return;
-    }
-
-    case 'unrelated': {
-      // The candidate asked a question of their own. Answer it where we have an
-      // approved answer, and put the open question back underneath — one
-      // message, so their screen shows an exchange rather than a rebuff.
-      //
-      // §27 survives this: `faq.ts` writes only from the approved list and its
-      // output is guard-checked before it gets here, so no promise about a
-      // salary, a visa or a selection can reach a candidate.
-      const answered = await answerFromFaq({
-        question: interpretation.raw,
-        language: candidate.language,
-        languageOther: candidate.languageOther,
-      });
-
       if (answered.kind === 'staff') {
-        await ask(candidate, copy.OTHER_PROMPT, copy.OTHER_CHOICES, MENU.other);
+        await openMenu(candidate, MENU.other);
         return;
       }
-
       if (answered.kind === 'answered') {
-        // No staff button. The question was answered — offering a person on top
-        // of an answer is the reflex this branch exists to stop.
-        await reply(candidate, await renderRetry(step, candidate, answered.text), step.id);
+        // One message, so their screen shows an exchange rather than a rebuff,
+        // and the question underneath keeps their place.
+        await reply(candidate, await renderQuestion(candidate, step, answered.text), step.id);
         return;
       }
 
-      // Nothing approved covers it. Before falling back to the staff line, try
-      // reading it as a remark about the open question instead.
-      //
-      // The split between `related` and `unrelated` is a model's judgement and
-      // it is not stable: the same reply — "tailor machine" at the CNC machine
-      // question — came back `related` on one run and `unrelated` on the next.
-      // Both are correct readings; only one of them used to produce a useful
-      // message, and which one the candidate got was luck. This makes the two
-      // paths converge on the same reply rather than leaving that to the prompt.
-      //
-      // Not in strict mode. There `unrelated` means a question to the agency and
-      // nothing else, so a miss on the approved list is a question we have no
-      // approved answer for — and a model-written sentence in its place is the
-      // rambling strict mode exists to stop.
-      if (TUNABLES.strictReplies) {
-        await reply(candidate, await renderRetry(step, candidate, copy.OUT_OF_SCOPE), step.id);
-        return;
+      if (said.kind === 'unclear') {
+        // Counted, logged, and never escalated. A step that is misread by
+        // everybody is a step whose wording is wrong, and this is the only
+        // number that would show it.
+        const count = (candidate.unclearCount ?? 0) + 1;
+        await setState(candidate, { unclearCount: count });
+        if (count >= TUNABLES.maxAsksPerStep) {
+          logger.warn(
+            { waId: candidate.waId, step: step.id, count },
+            'a reply could not be read; re-asking rather than handing over',
+          );
+        }
       }
 
-      const asRemark = await respondInContext({
-        question: step.prompt.en,
-        options: acceptedChoices(step, candidate).map((c) => c.label.en),
-        context: step.expects?.context,
-        message: interpretation.raw,
-        language: candidate.language,
-        languageOther: candidate.languageOther,
-      });
-
-      if (asRemark.kind === 'staff') {
-        await ask(candidate, copy.OTHER_PROMPT, copy.OTHER_CHOICES, MENU.other);
-        return;
-      }
-
-      if (asRemark.kind === 'answered') {
-        await reply(candidate, await renderRetry(step, candidate, asRemark.text), step.id);
-        return;
-      }
-
-      // Genuinely nothing to say. They are told staff will pick it up — which is
-      // true — but no button is attached: a person is reached by asking for one,
-      // and hanging the offer off every unanswerable question is what made the
-      // bot feel like it was showing them the door.
-      await reply(candidate, await renderRetry(step, candidate, copy.OUT_OF_SCOPE), step.id);
-      return;
-    }
-
-    case 'unclear': {
-      // Counted, logged, and never escalated.
-      //
-      // Two unreadable replies used to end the automated conversation and hand
-      // the candidate to a member of staff. That is the wrong trade: somebody
-      // mistyping a city name, or answering in a way the classifier could not
-      // place, has not asked for a person and does not want one — they want the
-      // question again. So the question comes again, for as long as it takes.
-      //
-      // The count is kept because it is worth seeing in the logs: a step that
-      // is misread by everybody is a step whose wording is wrong, and this is
-      // the only number that would show it.
-      const count = (candidate.unclearCount ?? 0) + 1;
-      await setState(candidate, { unclearCount: count });
-
-      if (count >= TUNABLES.maxAsksPerStep) {
-        logger.warn(
-          { waId: candidate.waId, step: step.id, count },
-          'a reply could not be read; re-asking rather than handing over',
-        );
-      }
-
-      // The classifier could not fit the reply into an answer. That is not the
-      // same as the reply being meaningless, and the two used to get the same
-      // sentence: "Sorry, I could not use that as an answer", over a message
-      // like "I will upload my passport" — which anybody reading it understands
-      // perfectly well, and which deserves an answer about the upload rather
-      // than a shrug.
-      //
-      // So the same fenced reply `related` uses is tried here too. It is
-      // grounded in the open question, the options, and the approved answers,
-      // its output is guard-checked, and it records nothing. When it has
-      // nothing safe to say — a genuine keysmash, a fragment — it declines and
-      // the fixed line below is sent exactly as before.
-      //
-      // Strict mode skips it. There the interpreter keeps "I will upload my
-      // passport" in `related`, so what reaches `unclear` is thanks, small talk,
-      // emoji and noise — and a model reply to those is the bot chatting.
-      const replied: RespondOutcome = TUNABLES.strictReplies
-        ? { kind: 'no_answer' }
-        : await respondInContext({
-            question: step.prompt.en,
-            options: acceptedChoices(step, candidate).map((c) => c.label.en),
-            context: step.expects?.context,
-            message: interpretation.raw,
-            language: candidate.language,
-            languageOther: candidate.languageOther,
-          });
-
-      if (replied.kind === 'staff') {
-        await ask(candidate, copy.OTHER_PROMPT, copy.OTHER_CHOICES, MENU.other);
-        return;
-      }
-
-      // No staff button either way: a typo in a city name is not a reason to
-      // offer a human, and the handoff above catches the second one anyway.
-      await reply(
+      await repeatQuestion(
         candidate,
-        await renderRetry(
-          step,
-          candidate,
-          replied.kind === 'answered'
-            ? replied.text
-            : // A step waiting for a file has one useful thing to say to words
-              // it could not place, and it is not that they were a bad answer.
-              wantsFileOnly
-              ? copy.DOCUMENT_NEEDS_FILE
-              : // The same message twice reads as the bot not listening. From the
-                // second miss it says plainly that the answer was not right for
-                // this question, which is more use than apologising again.
-                count >= TUNABLES.maxAsksPerStep
-                ? copy.ANSWER_NOT_RIGHT
-                : copy.UNCLEAR,
-        ),
-        step.id,
+        step,
+        turn,
+        // A question we have no approved answer for was still a readable
+        // question, and it is told so whatever the step is waiting for.
+        said.kind === 'unrelated' ? 'question' : wantsFileOnly(step) ? 'file' : 'unclear',
       );
-      return;
     }
-
-    default:
-      break;
   }
+}
 
-  // A real selection has been made. Page number is presentation state and must
-  // never follow the candidate into the next question or a later edit.
+/** Records an answer and moves on to the next question. */
+async function takeAnswer(
+  candidate: CandidateDoc,
+  turn: Turn,
+  step: FlowStep,
+  said: Answered,
+): Promise<void> {
+  // Page number is presentation state and must never follow the candidate into
+  // the next question or a later edit.
   if (candidate.listPage?.step === step.id) await clearListPage(candidate);
+  if (candidate.unclearCount) await setState(candidate, { unclearCount: 0 });
 
-  await setState(candidate, { unclearCount: 0 });
+  // `tapped` distinguishes an option the candidate actually pressed from one
+  // the interpreter chose on their behalf. Both arrive as ids; only the first
+  // is a statement that they are in that category and nothing more.
+  const tapped = !!turn.msg.replyId;
+  let lead: Localised | undefined;
 
-  if (step.input === 'multi_choice' && interpretation.kind === 'matched') {
-    const outcome = await accumulateMultiSelect(
-      candidate,
-      step,
-      interpretation.ids,
-      !!msg.replyId,
-    );
+  if (step.input === 'multi_choice' && said.kind === 'matched') {
+    const outcome = await accumulateMultiSelect(candidate, step, said.ids, tapped);
+    if (outcome === 'handled') return;
     if (outcome === 'waiting') {
-      await reply(candidate, await renderStep(step, candidate), step.id);
+      // The list goes up again with what they have so far, once for several
+      // quick taps.
+      if (!(await overtaken(turn.msg))) {
+        await reply(candidate, await renderStep(step, candidate), step.id);
+      }
       return;
     }
-    if (outcome === 'handled') return;
   } else {
-    // `tapped` distinguishes an option the candidate actually pressed from one
-    // the interpreter chose on their behalf. Both arrive as ids; only the first
-    // is a statement that they are in that category and nothing more.
-    const tapped = !!msg.replyId;
-    const answer: Answer =
-      interpretation.kind === 'matched'
-        ? { ids: interpretation.ids, raw: interpretation.raw, tapped }
-        : interpretation.kind === 'structured'
-          ? { fields: interpretation.fields, raw: interpretation.raw, tapped }
-          : { value: interpretation.value, raw: interpretation.raw, tapped };
+    const given: Answer =
+      said.kind === 'matched'
+        ? { ids: said.ids, raw: said.raw, tapped }
+        : said.kind === 'structured'
+          ? { fields: said.fields, raw: said.raw, tapped }
+          : { value: said.value, raw: said.raw, tapped };
 
-    if (await handleSpecialStep(candidate, step, answer)) return;
-    await recordAnswer(candidate, step, answer);
+    const outcome = await handleSpecialStep(candidate, step, given);
+    if (outcome === 'handled') return;
+    lead = outcome.lead;
+    await recordAnswer(candidate, step, given);
 
     // "Other" on a trade question needs the candidate's own words before moving on.
-    if (answer.ids?.includes('other') && (await askForOtherText(candidate, step))) return;
+    if (given.ids?.includes('other') && (await askForOtherText(candidate, step, lead))) return;
   }
 
-  // An answer that was understood but left the question unsatisfied would have
-  // the same question asked again next turn, and the turn after that, forever.
-  // It happens when the interpreter returns a value for a step that needed an
-  // option id — `total_experience` gets "about six" with no band, `location`
-  // yields only a country — and no amount of re-asking fixes it. Counted like a
-  // reply we could not read, so the conversation reaches a person instead.
+  // Understood, but it did not settle the question: `total_experience` given
+  // "about six" with no band, or words ahead of a photo. Asked again rather than
+  // handed to a person, who the candidate has not asked for.
   if ((!step.when || step.when(candidate)) && !step.satisfied(candidate)) {
-    // Understood, but it did not answer the question — `total_experience` given
-    // "about six" with no band, `location` yielding only a country. Asked
-    // again, and again, rather than handed to a person: the candidate is
-    // engaged and trying, and taking the conversation away from them at that
-    // moment is the opposite of helping.
     const count = (candidate.unclearCount ?? 0) + 1;
     await setState(candidate, { unclearCount: count });
-
     logger.warn({ waId: candidate.waId, step: step.id, count }, 'answer left the step unsatisfied');
-    // At a document question this is "ok", "sending now", "this is my passport"
-    // — words typed ahead of the photo, which the interpreter hands back as a
-    // value there is nowhere to put. They are told what the step is waiting
-    // for, not that they failed to answer it.
-    await reply(
-      candidate,
-      await renderRetry(
-        step,
-        candidate,
-        wantsFileOnly ? copy.DOCUMENT_NEEDS_FILE : copy.ANSWER_NOT_RIGHT,
-      ),
-      step.id,
-    );
+
+    if (wantsFileOnly(step)) await repeatQuestion(candidate, step, turn, 'file');
+    else await repeatQuestion(candidate, step, turn, 'unclear', copy.ANSWER_NOT_RIGHT);
     return;
   }
 
   await drainEditQueue(candidate, step.id);
+  await askNextQuestion(candidate, lead, { ack: !!lead });
+}
+
+/**
+ * A reply to a question that has its answer already.
+ *
+ * `currentStep` is a pointer, and pointers go stale: the next question failed to
+ * send, or a document is being read and the question after it has not been asked
+ * yet.
+ */
+async function answerSettled(
+  candidate: CandidateDoc,
+  turn: Turn,
+  step: FlowStep,
+): Promise<void> {
+  const { msg, text } = turn;
+  logger.info(
+    { waId: candidate.waId, step: step.id, tapped: msg.replyId },
+    'a reply to a question that is already answered',
+  );
+
+  // The next question follows the document by itself. A question of their own
+  // can be answered in the meantime.
+  if (beingRead(candidate, step)) {
+    if (msg.replyId || turn.unreadable || turn.voiceNoteUnread) return;
+    const said = await readReply(turn, step, acceptedChoices(step, candidate));
+    if (said.kind === 'staff') await openMenu(candidate, MENU.other);
+    if (said.kind !== 'unrelated') return;
+    const answered = await answerFor(candidate, said, step.prompt.en, []);
+    if (answered.kind === 'answered') await reply(candidate, { kind: 'text', body: answered.text });
+    return;
+  }
+
+  const next = nextStep(candidate);
+
+  if (!next && candidate.stage === 'REGISTRATION_COMPLETED') {
+    await setState(candidate, { currentStep: undefined });
+    await answerRegistered(candidate, turn);
+    return;
+  }
+
+  // Already up, on the first run of this message or a moment before this tap.
+  if (
+    next &&
+    ((turn.retried && (await shownSince(msg, next.id))) ||
+      (msg.replyId && justShown(candidate, next.id)))
+  ) {
+    await setState(candidate, { currentStep: next.id });
+    return;
+  }
+
+  // Nothing was wrong with what they wrote: there was nothing left for it to
+  // answer. They get the question that is open, introduced as exactly that.
+  const plain = !!msg.replyId || turn.retried || msg.rawType === 'sticker' || !!mannersOf(text);
+  await askNextQuestion(
+    candidate,
+    turn.unreadable
+      ? copy.UNSUPPORTED_MESSAGE
+      : turn.voiceNoteUnread
+        ? copy.VOICE_NOT_UNDERSTOOD
+        : plain
+          ? undefined
+          : turn.returning
+            ? copy.WELCOME_BACK
+            : copy.CONTINUE_BELOW,
+  );
+}
+
+/** The candidate's own words behind an "Other" choice. */
+async function answerOther(candidate: CandidateDoc, turn: Turn, open: string): Promise<void> {
+  const step = stepById(open.slice(0, -OTHER_SUFFIX.length));
+  if (!step) {
+    await askNextQuestion(candidate);
+    return;
+  }
+
+  const text = turn.msg.replyId ? '' : turn.text.trim();
+  const manners = mannersOf(text);
+
+  if (!text || manners) {
+    const reason: Reason = turn.voiceNoteUnread
+      ? 'voice'
+      : turn.unreadable
+        ? 'unreadable'
+        : turn.returning || manners?.has('greeting')
+          ? 'greeting'
+          : 'nudge';
+    // "Ok" and "thanks" do not say what work they do, and need no reply either.
+    if (reason === 'nudge' && !turn.msg.replyId && (!text || isSmallTalk(text))) return;
+
+    await sayOnce(candidate, turn, open, reason, async () => {
+      await askForOtherText(candidate, step, leadFor(candidate, turn, open, reason));
+    });
+    return;
+  }
+
+  await appendOtherAnswer(candidate, step, text);
+  await setState(candidate, { currentStep: step.id, unclearCount: 0 });
+  await drainEditQueue(candidate, step.id);
   await askNextQuestion(candidate);
+}
+
+/* ---- a menu, or something asked from one ---- */
+
+/** A month in a typed date, in the spelling it is usually given. */
+const MONTH_NAME =
+  /\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b/i;
+
+const digitsIn = (text: string): string => text.replace(/\D/g, '');
+
+/** What the `ask:` steps wait for. False when the message does not have it. */
+async function takeTyped(candidate: CandidateDoc, turn: Turn, menu: string): Promise<boolean> {
+  const { msg } = turn;
+  const text = turn.text.trim();
+  const digits = digitsIn(text);
+
+  // "Wait 5 minutes" is not application number 5.
+  if (!msg.replyId && isSmallTalk(text)) return false;
+
+  switch (menu) {
+    case MENU.trackId:
+      // The row offered after two misses, or the same thing in words. Read
+      // before the id: "I lost my id 2 months ago" has a number in it.
+      if (msg.replyId === copy.CHOICE_FORGOT_ID.id || FORGOT_ID_WORDS.test(text)) {
+        await startForgotIdLookup(candidate);
+        return true;
+      }
+      if (!digits || text.length > 40) return false;
+      await lookUpApplication(candidate, text);
+      return true;
+
+    case MENU.forgotMobile:
+      if (digits.length < 6) return false;
+      await receiveForgotMobile(candidate, digits);
+      return true;
+
+    case MENU.trackDob:
+      if (!digits && !MONTH_NAME.test(text)) return false;
+      await verifyTrackingDob(candidate, turn);
+      return true;
+
+    case MENU.forgotDob:
+      if (!digits && !MONTH_NAME.test(text)) return false;
+      await verifyForgotIdentity(candidate, turn);
+      return true;
+
+    case MENU.contact: {
+      const email = /[^\s@<>(),;:]+@[^\s@<>(),;:]+\.[^\s@<>(),;:]+/.exec(text)?.[0];
+      const number = /\+?\d[\d\s().-]{4,}\d/.exec(text)?.[0].trim();
+      if (!email && digitsIn(number ?? '').length < 6) return false;
+      const write = buildProfileWrite(
+        candidate,
+        email ? { email } : { alternateNumber: number },
+        { source: 'chat', raw: text, overwrite: true },
+      );
+      await recordsFor(candidate.enquiry).updateOne(
+        { _id: candidate._id },
+        {
+          $set: { ...write.set, updatedAt: new Date() },
+          $push: { history: { $each: write.changes } },
+        },
+      );
+      await scheduleCrmSync(candidate);
+      await closeMenu(candidate, copy.UPDATE_SAVED);
+      return true;
+    }
+
+    default:
+      return false;
+  }
+}
+
+/** Leaves a menu for whatever came before it, or for nothing once registered. */
+async function closeMenu(candidate: CandidateDoc, lead?: Localised): Promise<void> {
+  if (RESUMABLE_STAGES.has(candidate.stage)) {
+    await continueSession(candidate, lead);
+    return;
+  }
+  if (lead) await tell(candidate, lead);
+  await setState(candidate, { currentStep: undefined });
+}
+
+/**
+ * What somebody can say at a menu besides the rows it shows: the menu it was
+ * opened from. Not at the one that deletes a profile, where only a plain yes or
+ * no will do.
+ */
+function optionsBehind(candidate: CandidateDoc, menu: string): Choice[] {
+  if (menu === MENU.delete) return [];
+  const rows =
+    candidate.stage === 'REGISTRATION_COMPLETED'
+      ? copy.RETURNING_CHOICES
+      : (candidate.resumeStep ?? nextStep(candidate)?.id) === 'entry'
+        ? copy.ENTRY_CHOICES.filter((c) => c.id !== 'other')
+        : [];
+  const files = menu === MENU.certificate ? DOCUMENT_FALLBACKS : [];
+  return [...rows, ...files].map((c) => ({ ...c, hidden: true }));
+}
+
+/**
+ * Takes a message as a reply to the question a menu covers, which is open again
+ * from here.
+ */
+async function answerUnderneath(candidate: CandidateDoc, turn: Turn): Promise<void> {
+  const at = candidate.resumeStep ?? nextStep(candidate)?.id;
+  const step = at ? stepById(at) : undefined;
+  const back: Turn = { ...turn, returning: true };
+
+  // Consent is only ever given to the question itself, with its text in view.
+  if (!at || at === 'consent' || !(step || at.endsWith(OTHER_SUFFIX))) {
+    await continueSession(candidate, copy.WELCOME_BACK);
+    return;
+  }
+  await setState(candidate, { currentStep: at, resumeStep: undefined });
+  if (step) await answerQuestion(candidate, back, step);
+  else await answerOther(candidate, back, at);
+}
+
+/** "Continue, later or start again?", under a reminder or before a restart. */
+async function answerResume(candidate: CandidateDoc, turn: Turn, menu: string): Promise<void> {
+  const { msg, text } = turn;
+
+  // Its own rows and a plain yes or no, and nothing else. No model: the question
+  // underneath may be the consent, and a "yes" said here is not a yes to that.
+  // A number is left alone too, because it may be years of experience.
+  const said =
+    msg.replyId || !/^\s*\d+\s*$/.test(text)
+      ? resolveLocally({
+          step: pseudoStep(menu),
+          choices: MENU_CHOICES[menu] ?? [],
+          text,
+          replyId: msg.replyId,
+        })
+      : undefined;
+
+  if (said?.kind === 'matched') {
+    await handleMenuAnswer(candidate, menu, said.ids[0]!);
+  } else if (!msg.replyId && RESTART_WORDS.test(text)) {
+    await handleMenuAnswer(candidate, menu, 'restart');
+  } else if (!msg.replyId && saysNo(text)) {
+    // "No" to "would you like to continue?", where no row says "later".
+    await handleMenuAnswer(candidate, menu, 'later');
+  } else if (said?.kind !== 'courtesy') {
+    await answerUnderneath(candidate, turn);
+  }
+}
+
+async function answerMenu(candidate: CandidateDoc, turn: Turn, menu: string): Promise<void> {
+  const { msg, text } = turn;
+  const registered = candidate.stage === 'REGISTRATION_COMPLETED';
+  // An id asked for a second time comes with the way out for who has lost it.
+  const choices =
+    menu === MENU.trackId && candidate.candidateId
+      ? [copy.CHOICE_FORGOT_ID]
+      : (MENU_CHOICES[menu] ?? []);
+  const again = (reason: Reason, other: MenuText = {}): Promise<void> =>
+    repeatMenu(candidate, menu, turn, reason, {
+      lead: leadFor(candidate, turn, menu, reason),
+      choices,
+      ...other,
+    });
+
+  if (turn.voiceNoteUnread || turn.unreadable) {
+    await again(turn.voiceNoteUnread ? 'voice' : 'unreadable');
+    return;
+  }
+  if (menu === MENU.resume || menu === MENU.reminder) {
+    await answerResume(candidate, turn, menu);
+    return;
+  }
+  if (await takeTyped(candidate, turn, menu)) return;
+
+  const closes = menu === MENU.edit || menu === MENU.update || menu.startsWith('ask:');
+  if (closes && !msg.replyId && saysNothingToChange(text)) {
+    await closeMenu(candidate, registered ? copy.NOTED : undefined);
+    return;
+  }
+
+  // An answer to the question underneath, typed past a menu nobody asked for.
+  const under = candidate.resumeStep ? stepById(candidate.resumeStep) : undefined;
+  if (menu === MENU.other && under && !msg.replyId && !mannersOf(text)) {
+    const meant = resolveLocally({ step: under, choices: acceptedChoices(under, candidate), text });
+    if (meant?.kind === 'matched') {
+      await answerUnderneath(candidate, turn);
+      return;
+    }
+  }
+
+  const said = await readReply(turn, pseudoStep(menu), [
+    ...choices,
+    ...optionsBehind(candidate, menu),
+  ]);
+
+  switch (said.kind) {
+    case 'matched': {
+      const id = said.ids[0]!;
+      const entry = stepById('entry');
+      if (choices.some((c) => c.id === id)) await handleMenuAnswer(candidate, menu, id);
+      else if (DOCUMENT_FALLBACKS.some((c) => c.id === id)) {
+        await closeMenu(candidate, id === 'later' ? copy.WILL_WAIT : copy.NOTED);
+      } else if (registered) await handleMenuAnswer(candidate, MENU.returning, id);
+      else if (entry) await takeAnswer(candidate, turn, entry, said);
+      return;
+    }
+
+    case 'courtesy':
+      return;
+
+    case 'greeting':
+      if (registered) await repeatMenu(candidate, MENU.returning, turn, 'greeting', {});
+      else if (turn.returning || menu.startsWith('ask:')) {
+        await continueSession(candidate, turn.returning ? copy.WELCOME_BACK : copy.GREETING_CONTINUE);
+      } else await again('greeting');
+      return;
+
+    case 'nudge':
+      await again('nudge');
+      return;
+
+    case 'unavailable':
+      await again('busy');
+      return;
+
+    case 'staff':
+      await openMenu(candidate, MENU.other);
+      return;
+
+    case 'command':
+      if (said.command === 'delete') await openMenu(candidate, MENU.delete);
+      else if (candidate.consent?.given) await openMenu(candidate, MENU.update);
+      else await again('nudge');
+      return;
+
+    default: {
+      const answered = await answerFor(candidate, said, pseudoStep(menu).prompt.en, choices);
+      if (answered.kind === 'staff') await openMenu(candidate, MENU.other);
+      else if (answered.kind === 'answered') {
+        await showMenu(candidate, menu, { lead: answered.text, choices });
+      } else if (menu === MENU.certificate) await again('file', { lead: undefined });
+      // "You can choose one of these" needs something to choose from.
+      else if (said.kind === 'unrelated' && choices.length && menu !== MENU.trackId) {
+        await again(
+          'question',
+          menu === MENU.other
+            ? { body: copy.CANNOT_ANSWER, lead: undefined }
+            : { lead: copy.CANNOT_ANSWER },
+        );
+      } else await again('unclear');
+    }
+  }
+}
+
+/* ---- nothing open ---- */
+
+/** Somebody already registered, with nothing open but their menu (§20). */
+async function answerRegistered(candidate: CandidateDoc, turn: Turn): Promise<void> {
+  const { msg, text } = turn;
+  const again = (reason: Reason, other: MenuText = {}): Promise<void> =>
+    repeatMenu(candidate, MENU.returning, turn, reason, other);
+
+  if (turn.voiceNoteUnread || turn.unreadable) {
+    await again(turn.voiceNoteUnread ? 'voice' : 'unreadable', {
+      body: turn.voiceNoteUnread ? copy.VOICE_NOT_UNDERSTOOD : copy.UNSUPPORTED_MESSAGE,
+    });
+    return;
+  }
+  // Nothing has been asked, so a yes or a no is only manners.
+  if (!msg.replyId && (saysYes(text) || saysNothingToChange(text))) return;
+
+  // "2" means a row only while the rows are on their screen.
+  const open = candidate.currentStep === MENU.returning;
+  const said = await readReply(
+    { ...turn, returning: false },
+    pseudoStep(MENU.returning),
+    open ? copy.RETURNING_CHOICES : copy.RETURNING_CHOICES.map((c) => ({ ...c, hidden: true })),
+  );
+
+  switch (said.kind) {
+    case 'matched':
+      await handleMenuAnswer(candidate, MENU.returning, said.ids[0]!);
+      return;
+
+    case 'courtesy':
+      return;
+
+    case 'greeting':
+    case 'nudge':
+      // On another number the menu is not in front of them, however recent it is.
+      if (turn.movedLine || !justShown(candidate, MENU.returning)) await again(said.kind);
+      return;
+
+    case 'staff':
+      await openMenu(candidate, MENU.other);
+      return;
+
+    case 'command':
+      await openMenu(candidate, said.command === 'delete' ? MENU.delete : MENU.update);
+      return;
+
+    case 'unavailable':
+      await again('busy', { body: copy.BUSY_TRY_AGAIN });
+      return;
+
+    default: {
+      const answered = await answerFor(
+        candidate,
+        said,
+        copy.RETURNING_NO_ID.en.replace('{{name}}', ''),
+        copy.RETURNING_CHOICES,
+      );
+      if (answered.kind === 'staff') await openMenu(candidate, MENU.other);
+      else if (answered.kind === 'answered') {
+        await reply(candidate, { kind: 'text', body: answered.text });
+      } else await again('aside', { body: copy.CANNOT_ANSWER });
+    }
+  }
+}
+
+/**
+ * Somebody with nothing open who is not registered: they said "later" to a
+ * reminder, declined, or have just been told where an application stands.
+ */
+async function answerIdle(candidate: CandidateDoc, turn: Turn): Promise<void> {
+  const { msg, text } = turn;
+
+  // "Thanks" and "no" end a conversation that has stopped already.
+  if (!msg.replyId && (msg.rawType === 'sticker' || saysNo(text) || isSmallTalk(text))) return;
+
+  if (turn.voiceNoteUnread || turn.unreadable) {
+    await repeatOpen(candidate, turn, turn.voiceNoteUnread ? 'voice' : 'unreadable');
+    return;
+  }
+
+  // The welcome, or a question put aside with "later": it can be answered as if
+  // it had been asked again.
+  if (candidate.resumeStep || nextStep(candidate)?.id === 'entry') {
+    await answerUnderneath(candidate, turn);
+    return;
+  }
+  await continueSession(candidate, copy.WELCOME_BACK);
+}
+
+/** A business contact whose enquiry is in. They are told so once, not every time. */
+async function answerSubmitted(candidate: CandidateDoc, turn: Turn): Promise<void> {
+  const manners = mannersOf(turn.text);
+  // "Hi" and a lone "sir" are somebody trying to get our attention. "Ok sir" is not.
+  const speaksUp =
+    !isSmallTalk(turn.text) &&
+    (['greeting', 'hai', 'address', 'lost'] as const).some((manner) => manners?.has(manner));
+  if (turn.msg.rawType === 'sticker' || (manners && !speaksUp)) return;
+  await sayOnce(candidate, turn, 'b2b', 'submitted', () =>
+    tell(candidate, copy.B2B_ALREADY_SUBMITTED),
+  );
+}
+
+/**
+ * Eligibility is final (§12, the minimum age). Deleting the profile stays
+ * available for privacy; registration, updates and new files do not.
+ */
+async function answerNotEligible(candidate: CandidateDoc, turn: Turn): Promise<void> {
+  const { msg, text } = turn;
+
+  if (detectGlobalCommand(text, msg.replyId) === 'delete') {
+    await openMenu(candidate, MENU.delete);
+    return;
+  }
+  if (candidate.currentStep !== MENU.delete) {
+    logger.info({ waId: candidate.waId }, 'inbound ignored: candidate is not eligible');
+    return;
+  }
+
+  const said = await readReply(turn, pseudoStep(MENU.delete), copy.DELETE_CHOICES);
+  if (said.kind === 'matched') await handleMenuAnswer(candidate, MENU.delete, said.ids[0]!);
+  else if (said.kind !== 'courtesy') await repeatMenu(candidate, MENU.delete, turn, 'nudge', {});
 }
 
 /* ─────────────────────────────────────────────────────────────────────────────
  * Documents, after extraction
  * ───────────────────────────────────────────────────────────────────────────*/
 
-/**
- * What to say the moment a file arrives.
- *
- * A CV is acknowledged straight away and the next question waits for extraction,
- * so the questions the CV answers are never asked (§5). An identity document is
- * not called "received" until it has been read, because §14 forbids saying so
- * before the upload is known to be usable.
- */
 /**
  * Tells the candidate the file they sent is not the document that was asked for.
  *
@@ -3730,15 +4419,14 @@ async function unusableUploadLead(
   return (await renderMessage(copy.DOCUMENT_INCOMPLETE, candidate, { detail })).body;
 }
 
+/** Says that a file arrived, or leaves that to whoever reads it. */
 async function acknowledgeDocument(
   candidate: CandidateDoc,
+  turn: Turn,
   docType: string,
   joinedBurst = false,
 ): Promise<void> {
-  // A further page of a document that is already being read. The line below
-  // was sent a moment ago for the first page and covers this one too — a
-  // passport sent as two photos used to get "One minute — looking at the
-  // pages." twice in a row.
+  // A further page of a document that is already being read.
   if (joinedBurst && GATED.has(docType)) {
     logger.info(
       { waId: candidate.waId, docType },
@@ -3746,20 +4434,123 @@ async function acknowledgeDocument(
     );
     return;
   }
-  if (docType === 'cv') {
-    await tell(candidate, copy.CV_RECEIVED);
-    return;
-  }
-  if (GATED.has(docType)) {
-    await tell(candidate, copy.CHECKING_DOCUMENT);
+
+  // Ahead of the questions that come before files. It is kept, and the question
+  // on their screen is still the one to answer.
+  if (!candidate.consent?.given && candidate.enquiry !== 'b2b') {
+    await repeatOpen(candidate, turn, 'saved');
     return;
   }
 
-  // Nothing is read from this one, so there is nothing to wait for and nothing
-  // to hedge about: it arrived, it is on file, and the next question follows in
-  // the same turn.
-  await tell(candidate, copy.DOCUMENT_RECEIVED);
-  await askNextQuestion(candidate);
+  if (docType === 'job_poster') {
+    await answerJobPoster(candidate);
+    return;
+  }
+
+  // §5 wants the CV confirmed at once. The questions it answers wait for it.
+  if (docType === 'cv') {
+    await tell(candidate, candidate.completedAt ? copy.DOCUMENT_RECEIVED : copy.CV_RECEIVED);
+    return;
+  }
+
+  // §14 forbids "received" before it is known to be usable. Most are read in a
+  // few seconds and get one message that says so; `noteSlowDocument` is for the
+  // ones that are not.
+  if (GATED.has(docType)) {
+    await queue.enqueue(
+      'document_note',
+      { waId: candidate.waId, docType, since: Date.now() },
+      { delayMs: TUNABLES.checkingNoteSeconds * 1000 },
+    );
+    return;
+  }
+
+  // Nothing is read from this one, so the next question follows in the same
+  // message. Several files sent together are acknowledged once, by the last.
+  if (candidate.enquiry !== 'b2b' && (await moreFilesComing(turn.msg))) return;
+  await askNextQuestion(candidate, copy.DOCUMENT_RECEIVED, { ack: true });
+}
+
+/**
+ * Says that a document is still being read, when that takes long enough for
+ * them to wonder. Queued as the file arrives; anything said since stands in
+ * for it.
+ */
+export async function noteSlowDocument(note: {
+  waId: string;
+  docType: string;
+  since: number;
+}): Promise<void> {
+  const candidate = await findConversation(note.waId);
+  if (!candidate) return;
+  if (['HUMAN_HANDOFF', 'DELETED', 'NOT_ELIGIBLE'].includes(candidate.stage)) return;
+  if (!candidate.consent?.given && candidate.enquiry !== 'b2b') return;
+  if (candidate.documents?.[note.docType]?.status !== 'ocr_queued') return;
+  if ((candidate.lastOutboundAt?.getTime() ?? 0) > note.since) return;
+
+  await tell(candidate, copy.CHECKING_DOCUMENT);
+}
+
+/**
+ * Answers a job poster once it is known to be one.
+ *
+ * Called by the OCR worker when a photo filed as a passport or an Aadhaar turns
+ * out to be a poster (`ocr/veris.ts`), under the candidate's lock.
+ */
+export async function acknowledgeJobPoster(candidateId: ObjectId, since?: Date): Promise<void> {
+  const candidate = await findConversationById(candidateId);
+  if (!candidate) return;
+  await answerJobPoster(candidate, since);
+}
+
+/**
+ * What a job poster is answered with.
+ *
+ * Somebody registered is asked whether staff should call them about it, which
+ * is the one way a poster reaches a person. Anybody else has it saved and is
+ * taken back to the question they are on. Several posters sent together get one
+ * reply, and none gets a reply before the consent, which has already said that
+ * the file was saved.
+ */
+async function answerJobPoster(candidate: CandidateDoc, since?: Date): Promise<void> {
+  candidate.documents = withMissingSlots(candidate.documents);
+  candidate.profile ??= {};
+  candidate.fieldMeta ??= {};
+  candidate.history ??= [];
+
+  const now = new Date();
+  const toldAt = candidate.jobPosters?.toldAt;
+  const answered =
+    !!toldAt && now.getTime() - new Date(toldAt).getTime() < TUNABLES.asideQuietMinutes * 60_000;
+  const speaks =
+    !answered &&
+    !!candidate.consent?.given &&
+    !['HUMAN_HANDOFF', 'DELETED', 'NOT_ELIGIBLE'].includes(candidate.stage);
+
+  await setState(candidate, {
+    jobPosters: {
+      count: (candidate.jobPosters?.count ?? 0) + 1,
+      lastAt: now,
+      ...(speaks ? { toldAt: now } : toldAt ? { toldAt } : {}),
+    },
+  });
+  await recordAudit({
+    waId: candidate.waId,
+    candidateId: candidate.candidateId,
+    event: 'job_poster_received',
+    detail: speaks ? 'answered' : 'kept without a reply',
+  });
+  if (!speaks) return;
+
+  if (candidate.completedAt && candidate.candidateId) {
+    await openMenu(candidate, MENU.poster);
+    return;
+  }
+  await askNextQuestion(
+    candidate,
+    candidate.enquiry === 'apply' ? copy.JOB_POSTER_APPLY : copy.JOB_POSTER_SAVED,
+    { ack: true, since },
+  );
 }
 
 export interface DocumentOutcome {
@@ -4107,7 +4898,7 @@ export async function uploadStillCurrent(
  *
  * This is what moves the conversation on after a gated upload: an unusable
  * document is sent back with what is wrong (§14), and a good one is
- * acknowledged and followed by the next question.
+ * acknowledged and followed by the next question, in one message.
  *
  * Called on the failure path too, so a candidate is never left waiting on an
  * extraction that never finished.
@@ -4153,6 +4944,10 @@ export async function resumeAfterDocument(
     return;
   }
 
+  // They may have gone on talking while it was read. A question that has been
+  // put to them since the file came in is not put to them twice.
+  const asking: Asking = { ack: true, since: uploadId?.getTimestamp() };
+
   // A CV is never re-requested for being hard to read. It is a convenience: what
   // it yields skips questions, and what it does not, the flow simply asks (§5).
   //
@@ -4165,7 +4960,7 @@ export async function resumeAfterDocument(
     // The file itself satisfies the CV step. A partial extraction only means
     // that the unanswered profile fields must be collected in chat.
     if (outcome.complete || candidate.documents.cv?.documentId) {
-      await askNextQuestion(candidate);
+      await askNextQuestion(candidate, undefined, asking);
       return;
     }
 
@@ -4175,11 +4970,15 @@ export async function resumeAfterDocument(
     // Asked for twice already — the CV is optional, so stop chasing it and let
     // the flow collect the same details by question instead (§5).
     if (slot.askedCount >= TUNABLES.maxAsksPerDocument) {
-      await askNextQuestion(candidate);
+      await askNextQuestion(candidate, undefined, asking);
       return;
     }
 
-    await askNextQuestion(candidate, await wrongDocumentLead(candidate, 'cv', outcome.looksLike));
+    await askNextQuestion(
+      candidate,
+      await wrongDocumentLead(candidate, 'cv', outcome.looksLike),
+      asking,
+    );
     return;
   }
 
@@ -4211,7 +5010,12 @@ export async function resumeAfterDocument(
         { _id: candidateId },
         { $set: { status: 'documents_incomplete' as CandidateStatus, updatedAt: new Date() } },
       );
-      await askNextQuestion(candidate);
+      // Somebody already registered has no next question, only the file they
+      // have just sent, so they are told what was wrong with it.
+      const lead = candidate.completedAt
+        ? await unusableUploadLead(candidate, docType, outcome)
+        : undefined;
+      await askNextQuestion(candidate, lead, asking);
       return;
     }
 
@@ -4219,16 +5023,9 @@ export async function resumeAfterDocument(
     // belongs to are two bubbles for one event, and on a phone the question can
     // arrive above the sentence explaining it — which is exactly how "send it
     // again" ended up reading as if the bot had already moved on.
-    await askNextQuestion(candidate, await unusableUploadLead(candidate, docType, outcome));
+    await askNextQuestion(candidate, await unusableUploadLead(candidate, docType, outcome), asking);
     return;
   }
-
-  const acknowledgement: Record<string, Localised> = {
-    passport: copy.PASSPORT_RECEIVED,
-    aadhaar: copy.AADHAAR_RECEIVED,
-  };
-
-  if (acknowledgement[docType]) await tell(candidate, acknowledgement[docType]!);
 
   // §12 — whether the passport is in date, decided from the page rather than
   // from memory.
@@ -4239,19 +5036,32 @@ export async function resumeAfterDocument(
   // just read the real one, `mergeExtractedProfile` has already written it, and
   // this is the first moment the answer is actually known.
   //
-  // Said once, and only when there is something to say. An expired booklet and
-  // one with a few months left are different messages because they call for
-  // different things from the candidate. Neither stops the conversation: the
-  // passport is on file, staff can see the flag, and telling someone their
-  // renewal is due is not a reason to refuse their registration.
-  if (docType === 'passport') await reportPassportValidity(candidate);
+  // Neither answer stops the conversation: the passport is on file, staff can
+  // see the flag, and telling someone their renewal is due is not a reason to
+  // refuse their registration.
+  const validity = docType === 'passport' ? passportValidityNews(candidate) : undefined;
+
+  const received = docType === 'passport' ? copy.PASSPORT_RECEIVED : copy.AADHAAR_RECEIVED;
+  const lines = [await leadText(candidate, received)];
+  if (validity) {
+    lines.push(
+      (
+        await renderMessage(
+          validity.expired ? copy.PASSPORT_EXPIRED : copy.PASSPORT_EXPIRING_SOON,
+          candidate,
+          { expiry: validity.expiry },
+        )
+      ).body,
+    );
+  }
 
   // The ATS holds a row per upload with what was read off it, and this is the
   // moment there is something to read. Only once the conversation has produced
   // a record worth exporting — before that, completion will carry it.
   await exportAfterExtraction(candidate);
 
-  await askNextQuestion(candidate);
+  await askNextQuestion(candidate, lines.join('\n\n'), asking);
+  if (validity) await recordPassportValidity(candidate, validity);
 }
 
 /**
@@ -4274,57 +5084,63 @@ async function exportAfterExtraction(candidate: CandidateDoc): Promise<void> {
   await queue.enqueue('ats_export', { waId: candidate.waId });
 }
 
+interface PassportValidity {
+  expiry: string;
+  expired: boolean;
+}
+
 /**
- * Tells the candidate what the passport extractor read about their expiry date.
+ * What the passport says about its expiry, where the candidate should know.
  *
- * Marked on the record so it is said once per expiry date rather than once per
- * upload — a candidate who sends a clearer photo of the same expired passport
- * has already been told.
+ * Once per expiry date rather than once per upload: a candidate who sends a
+ * clearer photo of the same expired passport has already been told.
  */
-async function reportPassportValidity(candidate: CandidateDoc): Promise<void> {
+function passportValidityNews(candidate: CandidateDoc): PassportValidity | undefined {
   const expiry = candidate.profile?.passportExpiry;
-  if (!expiry) return;
+  if (!expiry || candidate.profile.passportExpiryNotifiedFor === expiry) return undefined;
 
-  const flag = passportExpiryFlag(candidate.profile ?? {});
-  if (!flag || (!flag.expired && !flag.expiringSoon)) return;
+  const flag = passportExpiryFlag(candidate.profile);
+  if (!flag || (!flag.expired && !flag.expiringSoon)) return undefined;
+  return { expiry, expired: flag.expired };
+}
 
-  if (candidate.profile?.passportExpiryNotifiedFor === expiry) return;
-
+/** Marks them as told. After the message is sent, so that a failed send is tried again. */
+async function recordPassportValidity(
+  candidate: CandidateDoc,
+  { expiry, expired }: PassportValidity,
+): Promise<void> {
   await recordsFor(candidate.enquiry).updateOne(
     { _id: candidate._id },
     { $set: { 'profile.passportExpiryNotifiedFor': expiry, updatedAt: new Date() } },
   );
   candidate.profile.passportExpiryNotifiedFor = expiry;
 
-  await tell(
-    candidate,
-    flag.expired ? copy.PASSPORT_EXPIRED : copy.PASSPORT_EXPIRING_SOON,
-    { expiry },
-  );
-
   await recordAudit({
     waId: candidate.waId,
     candidateId: candidate.candidateId,
-    event: flag.expired ? 'passport_expired' : 'passport_expiring_soon',
+    event: expired ? 'passport_expired' : 'passport_expiring_soon',
     detail: `expiry ${expiry} read from the passport`,
   });
 
   logger.info(
-    { waId: candidate.waId, expiry, expired: flag.expired },
+    { waId: candidate.waId, expiry, expired },
     'candidate told what the passport says about its expiry',
   );
 }
 
-/** Raised once, when documents disagree about who the candidate is (§17). */
+/**
+ * Raised once, when documents disagree about who the candidate is (§17).
+ *
+ * For staff only. §17 forbids running the investigation over WhatsApp, so there
+ * is nothing the candidate could do about it from here, and a message saying
+ * their details do not match only alarmed people in the middle of registering.
+ */
 export async function flagIdentityMismatch(
   candidateId: ObjectId,
   differences: string[],
 ): Promise<void> {
   const candidate = await findConversationById(candidateId);
   if (!candidate || candidate.profile?.identityFlagged) return;
-
-  candidate.documents = withMissingSlots(candidate.documents);
-  candidate.profile ??= {};
 
   await recordsFor(candidate.enquiry).updateOne(
     { _id: candidateId },
@@ -4338,17 +5154,40 @@ export async function flagIdentityMismatch(
   );
 
   logger.warn({ waId: candidate.waId, differences }, 'identity mismatch flagged for staff');
-
-  // §17 forbids running the investigation over WhatsApp, so this says only that
-  // someone will be in touch.
-  if (candidate.stage !== 'HUMAN_HANDOFF' && candidate.stage !== 'DELETED') {
-    await tell(candidate, copy.IDENTITY_MISMATCH);
-  }
 }
 
 /* ─────────────────────────────────────────────────────────────────────────────
  * §21  The one reminder
  * ───────────────────────────────────────────────────────────────────────────*/
+
+/**
+ * How long somebody must have been quiet to be reminded now, in minutes, or
+ * undefined while it is too early or too late in the day to write to anybody.
+ *
+ * A reminder that falls due at night waits for the morning. For somebody whose
+ * 24-hour window closes before then the morning is too late — only a template
+ * may be sent by that time — so the last hour of the evening takes them early.
+ */
+function reminderDueAfter(now: Date): number | undefined {
+  const clock = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Kolkata',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(now);
+  const read = (type: 'hour' | 'minute'): number =>
+    Number(clock.find((part) => part.type === type)?.value);
+
+  const { reminderFromHour: from, reminderUntilHour: until, reminderAfterHours } = TUNABLES;
+  const hour = read('hour');
+  if (hour < from || hour >= until) return undefined;
+
+  const usual = reminderAfterHours * 60;
+  if (hour !== until - 1) return usual;
+  // Half an hour over, so that a window closing just after the morning starts
+  // does not depend on the first sweep of the day landing before it.
+  return Math.min(usual, (hour - from) * 60 + read('minute') - 30);
+}
 
 /**
  * Sends the single permitted reminder to candidates who stopped mid-registration.
@@ -4357,8 +5196,10 @@ export async function flagIdentityMismatch(
  * the schedule — so a restart, a duplicate cron, or a second instance cannot
  * produce a second one.
  */
-export async function sendReminders(limit = 50): Promise<number> {
-  const cutoff = new Date(Date.now() - TUNABLES.reminderAfterHours * 60 * 60 * 1000);
+export async function sendReminders(limit = 50, now = new Date()): Promise<number> {
+  const quietFor = reminderDueAfter(now);
+  if (quietFor === undefined) return 0;
+  const cutoff = new Date(now.getTime() - quietFor * 60_000);
 
   // Candidates only. §21's reminder is written for someone part-way through a
   // registration; a business contact has none to be reminded about, and
@@ -4402,7 +5243,7 @@ export async function sendReminders(limit = 50): Promise<number> {
     );
     if (!claimed.modifiedCount) continue;
 
-    const insideWindow = (candidate.windowExpiresAt?.getTime() ?? 0) > Date.now();
+    const insideWindow = (candidate.windowExpiresAt?.getTime() ?? 0) > now.getTime();
 
     try {
       // After the claim, so a skipped record is not picked up again every run.
@@ -4416,9 +5257,7 @@ export async function sendReminders(limit = 50): Promise<number> {
       }
 
       if (insideWindow) {
-        await askResume(candidate, copy.REMINDER, copy.REMINDER_CHOICES, MENU.reminder, {
-          name: candidate.profile?.fullName ?? candidate.profileName ?? '',
-        });
+        await openMenu(candidate, MENU.reminder);
       } else {
         // Outside the window, only an approved template may be sent (§27).
         await sendReengagementTemplate(candidate.phone, candidate.phoneNumberId);

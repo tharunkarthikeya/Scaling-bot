@@ -265,7 +265,13 @@ export interface ModelTool {
  */
 export async function callTool(
   label: string,
-  params: { system: string[]; user: string; tool: ModelTool; maxTokens: number },
+  params: {
+    system: string[];
+    /** Text, or text and a picture (`conversation/poster.ts`). */
+    user: string | OpenAI.Chat.Completions.ChatCompletionContentPart[];
+    tool: ModelTool;
+    maxTokens: number;
+  },
 ): Promise<Record<string, unknown> | undefined> {
   const response = await callModel(label, () =>
     modelClient().chat.completions.create({

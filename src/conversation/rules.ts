@@ -271,6 +271,21 @@ export const DOCUMENTS: DocumentRequirement[] = [
     branch: 'b2b',
   },
   {
+    // Never asked for. A job poster a candidate forwarded, kept so that it is
+    // not filed as their passport and so staff can see which job they meant.
+    id: 'job_poster',
+    label: {
+      en: 'job poster',
+      ta: 'வேலை விளம்பரம்',
+      hi: 'नौकरी का पोस्टर',
+      te: 'ఉద్యోగ ప్రకటన',
+      ml: 'ജോലി പരസ്യം',
+    },
+    required: false,
+    keywords: ['job poster', 'job order', 'vacancy', 'vacancies'],
+    ocr: 'none',
+  },
+  {
     // Never asked for by the flow. It exists so a certificate the candidate
     // sends unprompted, or adds later through UPDATE (§22), has somewhere to go
     // rather than being filed as whatever we last asked for.
@@ -351,16 +366,48 @@ export const TUNABLES = {
    */
   maxAnswerTokens: 400,
   /**
-   * Replies we could not read before the conversation goes to a person.
-   *
-   * Two: the first unreadable reply is re-asked, the second hands over. The
-   * staff line is not offered anywhere in between — a candidate reaches a human
-   * by asking for one, or because the bot genuinely could not read them twice,
-   * and never as a shrug attached to a retry. Everything the bot *did*
-   * understand — a question of their own, a comment on the question asked — is
-   * answered by `faq.ts` or `respond.ts` and never counted here.
+   * The unreadable reply from which the wording changes. The first gets "I could
+   * not use that as an answer", this one and later "that does not answer this
+   * question". The count never hands the conversation to staff.
    */
   maxAsksPerStep: 2,
+  /**
+   * Minutes before the same remark about the same question is made again.
+   *
+   * The question is still on their screen, buttons and all. Repeating it under
+   * every one of four quick messages is the bot talking over itself.
+   */
+  repeatQuietMinutes: 3,
+  /**
+   * The same, for what no question is waiting on: contact cards, voice notes,
+   * and remarks from somebody who is already registered.
+   */
+  asideQuietMinutes: 10,
+  /**
+   * Whether a photo that fails as a passport or an Aadhaar is checked for being
+   * a job poster before the candidate is asked for the document again.
+   *
+   * People forward the posters they saw, to ask for that job. Read as their
+   * passport, a poster earned "not clear, please send again". The text the
+   * reader got back is tried first; the model is asked to look at the picture
+   * only when that says nothing, and only about a photo that is not an ID.
+   */
+  recogniseJobPosters: true,
+  /** Whether the model may look at such a photo when its text decides nothing. */
+  posterCheckWithModel: true,
+  /** Hours before a finished B2B enquiry is told again that it is finished. */
+  submittedQuietHours: 12,
+  /**
+   * Seconds a message Meta calls `unsupported` waits before it is answered.
+   *
+   * One often arrives a second or two ahead of a photo. Answering at once told
+   * people we could not open what they had sent just as the photo landed.
+   */
+  unsupportedWaitSeconds: 4,
+  /** A file this close to an `unsupported` message answers it. */
+  unsupportedFileSeconds: 15,
+  /** How long a document may take to read before we say we are still reading it. */
+  checkingNoteSeconds: 15,
   /**
    * Ceiling on a generated set of trade questions (`tradeQuestions.ts`). Two to
    * four questions with their options, in Tamil or Hindi, which cost noticeably
@@ -460,17 +507,18 @@ export const TUNABLES = {
    */
   reminderAfterHours: 20,
   /**
+   * The hours of the day a reminder may be sent in, on the agency's clock: from
+   * the first, up to but not including the second. One that falls due at night
+   * waits for the morning.
+   */
+  reminderFromHour: 8,
+  reminderUntilHour: 21,
+  /**
    * How long a registration session stays open with no reply.
    *
-   * Past this the session is closed and the candidate's next message is met with
-   * "continue where you stopped, or start again?" instead of a question they
-   * last saw hours ago with no memory of the context. Nothing is discarded —
-   * progress is written after every answer, so closing a session costs nothing.
-   *
-   * Was 5. Five minutes is shorter than a passport/Aadhaar upload plus OCR, so
-   * a candidate who tapped "Yes, correct" on a confirmation the bot had just
-   * sent was told "Welcome back, your registration is not finished" — the
-   * timer was counting from their last message, not from the bot's question.
+   * Past this the session is closed without a message. Their next one is read as
+   * the answer it usually is; "hi" gets the open question back under "welcome
+   * back". Nothing is discarded, because progress is written after every answer.
    */
   sessionTimeoutMinutes: 60,
   /**

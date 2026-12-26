@@ -6172,6 +6172,17 @@ await check('a staff enquiry reaches the CRM saying what it is (§24)', () => {
   assert.equal(handed.assignable, true);
 });
 
+await check('somebody registered who asks for staff is still registered in the CRM', () => {
+  const asked = readyForCrm();
+  asked.enquiry = 'staff';
+  asked.stage = 'HUMAN_HANDOFF';
+  asked.completedAt = new Date();
+  asked.candidateId = `${CANDIDATE_ID_PREFIX}-00007`;
+  const registration = toCrmPayload(asked).registration!;
+  assert.equal(registration.complete, true);
+  assert.equal(registration.enquiry, 'staff');
+});
+
 await check('the intake\u2019s country and job travel with it', () => {
   // The whole reason the intake asks them: whoever picks the enquiry up has the
   // destination and the job before they dial.

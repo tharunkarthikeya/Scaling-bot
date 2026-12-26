@@ -18,12 +18,12 @@
  */
 
 import assert from 'node:assert/strict';
-import { MongoMemoryServer } from 'mongodb-memory-server';
+import { createTestMongo } from './testing/mongo.js';
 import type { ObjectId } from 'mongodb';
 
 process.env.REDIS_URL = '';
 
-const mongo = await MongoMemoryServer.create();
+const mongo = await createTestMongo();
 
 process.env.NODE_ENV = 'test';
 process.env.MONGODB_URI = mongo.getUri();
@@ -234,15 +234,18 @@ await check('strict replies and no generated trade questions are on', () => {
   assert.equal(TUNABLES.generatedTradeQuestions, false);
 });
 
-await check('thanks / small talk gets the fixed re-ask, and no model-written reply', async () => {
+await check('thanks get no reply, and small talk the fixed re-ask: never a model-written one', async () => {
   script({
     interpret: { classification: 'unclear' },
     respond: { kind: 'answered', text: 'You are most welcome! We are always happy to help you.' },
   });
   const { waId } = await seed('full_name', {});
 
-  const sent = await say(waId, 'thank you so much bro');
+  const thanked = await say(waId, 'thank you so much bro');
+  assert.deepEqual(thanked, [], `thanks were answered:\n${joined(thanked)}`);
+  assert.equal(modelCalls.length, 0, 'the model was asked what "thank you" means');
 
+  const sent = await say(waId, 'today is very hot here bro');
   assert.ok(!modelCalls.includes('respond'), `a reply was written: ${modelCalls.join(', ')}`);
   assert.ok(!joined(sent).includes('most welcome'), joined(sent));
   assert.ok(has(sent, copy.UNCLEAR), `expected the fixed re-ask:\n${joined(sent)}`);
