@@ -29,6 +29,10 @@ export type Reason =
   | 'busy'
   /** A file that is not the document the open question asks for. */
   | 'wrong_file'
+  /** A PDF that needs a password. */
+  | 'locked'
+  /** A video, a sound file, a spreadsheet: nothing a document can be read from. */
+  | 'not_a_document'
   /** A file that arrived before the questions that come before files. */
   | 'saved'
   /** A button from an earlier message that no longer changes anything. */

@@ -363,6 +363,8 @@ export function ocrIdempotencyKey(params: {
   wamid: string;
   mediaId: string;
   extractor: VerisJobMode;
+  /** Given when only some pages are sent. The same key would return the failed job. */
+  pages?: number[];
 }): string {
-  return `whatsapp/${params.phoneNumberId}/${params.wamid}/${params.mediaId}/${params.extractor}`;
+  return `whatsapp/${params.phoneNumberId}/${params.wamid}/${params.mediaId}/${params.extractor}${params.pages ? `/pages-${params.pages.join('-')}` : ''}`;
 }

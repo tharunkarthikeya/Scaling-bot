@@ -63,6 +63,9 @@ const {
   turnsFor,
   updateUpload,
 } = await import('./db/models.js');
+const { config } = await import('./config.js');
+const { ingestionRows, openIngestion } = await import('./ingestion/ledger.js');
+const { whatsappKey } = await import('./ingestion/whatsapp.js');
 const { ensureStorageRoot, saveFile } = await import('./storage/index.js');
 const {
   endIdleSessions,
@@ -76,7 +79,7 @@ const {
 const { setModelClientForTests } = await import('./conversation/model.js');
 const { initialSlots } = await import('./conversation/checklist.js');
 const { dateFromReply } = await import('./conversation/cv.js');
-const { pagesOf, wordsInDocx } = await import('./conversation/filetype.js');
+const { pagesOf, shorterCopy, wordsInDocx } = await import('./conversation/filetype.js');
 const { languageWritten } = await import('./conversation/language.js');
 const { renderConfirmation } = await import('./conversation/render.js');
 const { PDFDocument } = await import('pdf-lib');
@@ -112,6 +115,9 @@ setModelClientForTests({
         modelCalls.push(name);
         if (name === 'sort_photo' && photoKind === 'throw') throw new Error('model refused the request');
         if (name === 'sort_file' && fileKind === 'throw') throw new Error('model refused the request');
+        if (name === 'sort_file' && fileKind === 'refused') {
+          throw Object.assign(new Error('400 the file could not be opened'), { status: 400 });
+        }
         const args =
           name === 'interpret'
             ? scripted
@@ -1208,6 +1214,187 @@ await check("each document gets its own pages, and a file that cannot be cut sta
   assert.deepEqual(part.getPages().map((page) => page.getWidth()), [200, 300]);
   for (const pages of [[], [9], [0], [1, 2, 3, 4]]) assert.equal(await pagesOf(bytes, pages), undefined);
   assert.equal(await pagesOf(Buffer.from('not a pdf'), [1]), undefined);
+});
+
+console.log('\nfiles that cannot be read');
+
+/** A PDF with this many pages put behind the upload; the media stub serves one page. */
+async function longFile(waId: string, docType: string, pages: number, extra = ''): Promise<ObjectId> {
+  const pdf = await PDFDocument.create();
+  for (let i = 0; i < pages; i++) pdf.addPage([100 + i, 500]);
+  const buffer = Buffer.concat([Buffer.from(await pdf.save()), Buffer.from(extra)]);
+  const { storageKey } = await saveFile({ waId, docType, buffer, mimeType: 'application/pdf' });
+  const uploadId = (await record(waId)).documents?.[docType]?.documentId as ObjectId;
+  await updateUpload(waId, docType, uploadId, { storageKey, sha256: storageKey });
+  return uploadId;
+}
+
+await check('a passport the reader fails on is asked for again, and never called received', async () => {
+  fileKind = 'passport';
+  const { waId } = await seed(AT_PASSPORT);
+  await inbound(waId, file('fail-terminal.pdf'));
+  const sent = await readAll(waId, ['passport']);
+  assert.equal(sent.length, 1, all(sent));
+  assert.ok(!says(sent, copy.PASSPORT_RECEIVED), all(sent));
+  assert.equal(sent[0]!.step, 'passport_upload', all(sent));
+  assert.equal((await record(waId)).documents?.passport?.status, 'incomplete');
+});
+
+await check('nor is an Aadhaar', async () => {
+  fileKind = 'aadhaar';
+  const { waId } = await atAadhaar();
+  await inbound(waId, file('fail-terminal.pdf'));
+  const sent = await readAll(waId, ['aadhaar']);
+  assert.ok(!says(sent, copy.AADHAAR_RECEIVED), all(sent));
+  assert.equal(sent[0]!.step, 'aadhaar_upload', all(sent));
+});
+
+await check('after two tries it moves on, still without saying received', async () => {
+  fileKind = 'passport';
+  const { waId } = await seed({
+    ...AT_PASSPORT,
+    documents: {
+      ...noCv(),
+      passport: { ...initialSlots().passport!, askedCount: TUNABLES.maxAsksPerDocument, lastAskedAt: minutesAgo(1) },
+    },
+  });
+  await inbound(waId, file('fail-terminal.pdf'));
+  const sent = await readAll(waId, ['passport']);
+  assert.ok(!says(sent, copy.PASSPORT_RECEIVED), all(sent));
+  assert.notEqual(sent[0]?.step, 'passport_upload', all(sent));
+  assert.equal((await record(waId)).documents?.passport?.status, 'incomplete');
+});
+
+await check('when the reader itself is down they are told staff will check it, not to send it again', async () => {
+  fileKind = 'passport';
+  const { waId } = await seed(AT_PASSPORT);
+  await inbound(waId, file('malformed.pdf'));
+  const uploadId = (await record(waId)).documents?.passport?.documentId as ObjectId;
+  await updateUpload(waId, 'passport', uploadId, { 'ocr.attempts': 99 });
+  const base = config.VERIS_OCR_BASE_URL;
+  config.VERIS_OCR_BASE_URL = 'http://127.0.0.1:1';
+  try {
+    const sent = await readAll(waId, ['passport']);
+    assert.equal(sent.length, 1, all(sent));
+    assert.ok(sent[0]!.text.startsWith('I have saved your passport, but I could not read it.'), all(sent));
+    assert.ok(!says(sent, copy.PASSPORT_RECEIVED), all(sent));
+    assert.notEqual(sent[0]!.step, 'passport_upload', all(sent));
+  } finally {
+    config.VERIS_OCR_BASE_URL = base;
+  }
+});
+
+await check('a CV that will not read holds nobody up', async () => {
+  fileKind = 'cv';
+  const { waId } = await seed({ currentStep: 'cv', documents: initialSlots() });
+  await inbound(waId, file('fail-terminal.pdf'));
+  const sent = await readAll(waId, ['cv']);
+  assert.equal(sent.length, 1, all(sent));
+  assert.notEqual(sent[0]!.step, 'cv', all(sent));
+});
+
+await check('a locked PDF is said to be locked, by the reader', async () => {
+  for (const [docType, step, more] of [
+    ['passport', 'passport_upload', AT_PASSPORT],
+    ['cv', 'cv', { currentStep: 'cv', documents: initialSlots() }],
+  ] as const) {
+    fileKind = docType;
+    const { waId } = await seed(more);
+    await inbound(waId, file('locked.pdf'));
+    const sent = await readAll(waId, [docType]);
+    assert.equal(sent.length, 1, all(sent));
+    assert.ok(sent[0]!.text.startsWith(copy.DOCUMENT_LOCKED.en), all(sent));
+    assert.equal(sent[0]!.step, step, all(sent));
+  }
+});
+
+await check('or as it arrives, and a card already read stays the card on file', async () => {
+  fileKind = 'refused';
+  const { waId } = await seed(AT_PASSPORT);
+  const mediaId = `FILE-${++serial}`;
+  const wamid = await arrives(waId, file('e-aadhaar.pdf', { mediaId }));
+  const { storageKey, sha256, byteSize } = await saveFile({
+    waId,
+    docType: 'passport',
+    buffer: Buffer.from('%PDF-1.7\ntrailer << /Encrypt 5 0 R >>\n%%EOF\n'),
+    mimeType: 'application/pdf',
+  });
+  const { row } = await openIngestion({ ...whatsappKey(wamid, mediaId), waId, mimeType: 'application/pdf' });
+  await ingestionRows().updateOne(
+    { idempotencyKey: row.idempotencyKey },
+    { $set: { storageKey, sha256, byteSize } },
+  );
+  const sent = await during(waId, () => handle(waId, wamid));
+  assert.equal(sent.length, 1, all(sent));
+  assert.ok(sent[0]!.text.startsWith(copy.DOCUMENT_LOCKED.en), all(sent));
+  assert.equal(sent[0]!.step, 'passport_upload');
+  assert.ok(!(await filed(waId, 'passport')) && !(await filed(waId, 'aadhaar')), 'filed as a card');
+  assert.ok(await filed(waId, 'certificate'), 'the file was not kept');
+});
+
+await check('a file too long for the reader is read from its main pages, and kept whole', async () => {
+  for (const [name, docType, more, pages] of [
+    ['too-long-4.pdf', 'cv', { currentStep: 'cv', documents: initialSlots() }, [1, 2, 3, 4]],
+    ['too-long-2.pdf', 'passport', AT_PASSPORT, [1, 9]],
+  ] as const) {
+    fileKind = docType;
+    const { waId } = await seed(more);
+    await inbound(waId, file(name));
+    const uploadId = await longFile(waId, docType, 9);
+    const before = (await findUpload(waId, docType, uploadId))!.storageKey;
+    const sent = await readAll(waId, [docType]);
+    const upload = (await findUpload(waId, docType, uploadId))!;
+    assert.equal(upload.ocr?.status, 'done');
+    assert.deepEqual(upload.ocr?.short?.pages, [...pages]);
+    assert.equal(upload.storageKey, before, 'the whole file was replaced');
+    assert.equal(sent.length, 1, all(sent));
+  }
+});
+
+await check('one nothing helps with ends, and is asked for again', async () => {
+  fileKind = 'passport';
+  const { waId } = await seed(AT_PASSPORT);
+  await inbound(waId, file('too-long-1.pdf'));
+  const uploadId = await longFile(waId, 'passport', 9);
+  const sent = await readAll(waId, ['passport']);
+  assert.equal((await findUpload(waId, 'passport', uploadId))?.ocr?.status, 'failed');
+  assert.equal(sent.length, 1, all(sent));
+  assert.equal(sent[0]!.step, 'passport_upload', all(sent));
+});
+
+await check('the pages are the first ones, with the last where it matters', async () => {
+  const pdf = await PDFDocument.create();
+  for (let i = 0; i < 9; i++) pdf.addPage([100 + i, 500]);
+  const bytes = Buffer.from(await pdf.save());
+  assert.deepEqual((await shorterCopy(bytes, 4))?.pages, [1, 2, 3, 4]);
+  assert.deepEqual((await shorterCopy(bytes, 4, { withLast: true }))?.pages, [1, 2, 3, 9]);
+  assert.deepEqual((await shorterCopy(bytes, 4, { of: [6, 5] }))?.pages, [5, 6]);
+  assert.equal(await shorterCopy(bytes, 9), undefined);
+  assert.equal(await shorterCopy(Buffer.from('no'), 2), undefined);
+});
+
+await check('a video is never a CV or a passport', async () => {
+  fileKind = 'throw';
+  for (const [slot, more] of [
+    ['cv', { currentStep: 'cv', documents: initialSlots() }],
+    ['passport', AT_PASSPORT],
+  ] as const) {
+    const { waId } = await seed(more);
+    const video = (): Incoming => ({ type: 'video', mediaId: `VID-${++serial}`, mimeType: 'video/mp4' });
+    const sent = await inbound(waId, video());
+    assert.equal(sent.length, 1, all(sent));
+    assert.ok(sent[0]!.text.startsWith(copy.FILE_NOT_A_DOCUMENT.en), all(sent));
+    assert.ok(!(await filed(waId, slot)), `the video was filed as the ${slot}`);
+    assert.ok(await filed(waId, 'certificate'), 'the video was not kept');
+    assert.deepEqual(await inbound(waId, video()), [], 'said again at once');
+  }
+});
+
+await check('a video nobody asked a document for is just received', async () => {
+  const { waId } = await registered({ currentStep: 'menu:update' });
+  const sent = await inbound(waId, { type: 'video', mediaId: `VID-${++serial}`, mimeType: 'video/mp4' });
+  assert.ok(!says(sent, copy.FILE_NOT_A_DOCUMENT), all(sent));
+  assert.ok(!(await filed(waId, 'passport')) && !(await filed(waId, 'aadhaar')));
 });
 
 console.log('\ndocuments as the first message');

@@ -472,6 +472,33 @@ export const DOCUMENT_NOT_READ: Localised = {
  * `identifyDocument` in the OCR client. Saying "that isn't your PAN" about a
  * blurred PAN would be both wrong and insulting, so the bar is deliberately high.
  */
+/** A PDF that opens only with a password. A downloaded Aadhaar always is one. */
+export const DOCUMENT_LOCKED: Localised = {
+  en: 'That PDF is locked with a password, so I cannot open it. Please send a copy without the password, or a clear photo or screenshot of it.',
+  ta: 'அந்த PDF-க்கு பாஸ்வேர்டு உள்ளதால் என்னால் திறக்க முடியவில்லை. பாஸ்வேர்டு இல்லாத PDF அல்லது தெளிவான போட்டோ / ஸ்கிரீன்ஷாட் அனுப்பவும்.',
+  hi: 'उस PDF पर पासवर्ड लगा है, इसलिए मैं उसे खोल नहीं पाया। कृपया बिना पासवर्ड वाली PDF, या उसकी साफ़ फ़ोटो या स्क्रीनशॉट भेजें।',
+  te: 'ఆ PDF కి పాస్‌వర్డ్ ఉంది, అందుకే నేను తెరవలేకపోయాను. దయచేసి పాస్‌వర్డ్ లేని PDF లేదా క్లియర్ ఫోటో / స్క్రీన్‌షాట్ పంపండి.',
+  ml: 'ആ PDF ന് പാസ്‌വേഡ് ഉള്ളതിനാൽ എനിക്ക് തുറക്കാൻ പറ്റിയില്ല. പാസ്‌വേഡ് ഇല്ലാത്ത PDF അല്ലെങ്കിൽ വ്യക്തമായ ഫോട്ടോ / സ്ക്രീൻഷോട്ട് അയക്കൂ.',
+};
+
+/** A video, or another kind of file no document can be read from. It is kept. */
+export const FILE_NOT_A_DOCUMENT: Localised = {
+  en: 'I have saved that file, but I cannot read a document from it. Please send your documents as a photo or PDF.',
+  ta: 'அந்தக் கோப்பைச் சேமித்துவிட்டேன், ஆனால் அதிலிருந்து ஆவணத்தைப் படிக்க முடியாது. உங்கள் ஆவணங்களை போட்டோ அல்லது PDF ஆக அனுப்பவும்.',
+  hi: 'वह फ़ाइल सेव कर ली है, लेकिन उससे मैं दस्तावेज़ नहीं पढ़ सकता। कृपया अपने दस्तावेज़ फ़ोटो या PDF में भेजें।',
+  te: 'ఆ ఫైల్ సేవ్ చేశాను, కానీ దాని నుండి డాక్యుమెంట్ చదవలేను. దయచేసి మీ డాక్యుమెంట్లను ఫోటో లేదా PDF గా పంపండి.',
+  ml: 'ആ ഫയൽ സേവ് ചെയ്തു, പക്ഷേ അതിൽ നിന്ന് ഡോക്യുമെന്റ് വായിക്കാൻ പറ്റില്ല. നിങ്ങളുടെ ഡോക്യുമെന്റുകൾ ഫോട്ടോ അല്ലെങ്കിൽ PDF ആയി അയക്കൂ.',
+};
+
+/** The reader was down, which sending it again would not change. Not "received ✅": nobody has read it. */
+export const DOCUMENT_FOR_STAFF: Localised = {
+  en: 'I have saved your {{document}}, but I could not read it. Our staff will check it.',
+  ta: 'உங்கள் {{document}}-ஐ சேமித்துவிட்டேன், ஆனால் என்னால் படிக்க முடியவில்லை. எங்கள் ஊழியர்கள் சரிபார்ப்பார்கள்.',
+  hi: 'आपका {{document}} सेव कर लिया है, लेकिन मैं उसे पढ़ नहीं पाया। हमारा स्टाफ़ उसे देखेगा।',
+  te: 'మీ {{document}} సేవ్ చేశాను, కానీ నేను చదవలేకపోయాను. మా స్టాఫ్ దాన్ని చూస్తారు.',
+  ml: 'നിങ്ങളുടെ {{document}} സേവ് ചെയ്തു, പക്ഷേ എനിക്ക് വായിക്കാൻ പറ്റിയില്ല. ഞങ്ങളുടെ സ്റ്റാഫ് അത് പരിശോധിക്കും.',
+};
+
 export const DOCUMENT_WRONG_TYPE: Localised = {
   en: 'That does not look like a {{document}}. Could you check the file and send your {{document}}?',
   ta: 'அது {{document}} போல் தெரியவில்லை. கோப்பைச் சரிபார்த்து உங்கள் {{document}}-ஐ அனுப்ப முடியுமா?',
