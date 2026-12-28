@@ -674,6 +674,10 @@ const START_STEPS: FlowStep[] = [
 
 ];
 
+const cvIsLocked = (c: CandidateDoc): boolean =>
+  c.documents?.cv?.status === 'incomplete' &&
+  !!c.documents.cv.note?.startsWith('pdf_password_protected');
+
 /**
  * The CV, asked immediately after the destination.
  *
@@ -736,8 +740,9 @@ const CV_STEP: FlowStep = {
   // pass OCR. Once its bytes are on file it has been submitted, even when the
   // resume extractor could read only part of it. The remaining profile fields
   // are collected by the normal questions instead of asking for the same CV
-  // again.
-  satisfied: (c) => !!c.documents?.cv?.documentId || documentSatisfied(c, 'cv'),
+  // again. One that needs a password is on file for nobody.
+  satisfied: (c) =>
+    (!!c.documents?.cv?.documentId && !cvIsLocked(c)) || documentSatisfied(c, 'cv'),
 };
 
 /* ─────────────────────────────────────────────────────────────────────────────

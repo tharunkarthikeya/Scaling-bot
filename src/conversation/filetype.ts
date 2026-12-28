@@ -139,6 +139,30 @@ export async function pagesOf(bytes: Buffer, wanted: number[]): Promise<Buffer |
   }
 }
 
+/**
+ * A few pages of a PDF that is too much for the reader: the first ones, and the
+ * last where that is asked for. Undefined when that is all it has, or it cannot
+ * be cut.
+ */
+export async function shorterCopy(
+  bytes: Buffer,
+  keep: number,
+  { of, withLast = false }: { of?: number[]; withLast?: boolean } = {},
+): Promise<{ bytes: Buffer; pages: number[] } | undefined> {
+  try {
+    const count = (await PDFDocument.load(bytes, { updateMetadata: false })).getPageCount();
+    const all = of?.length ? [...of].sort((a, b) => a - b) : Array.from({ length: count }, (_, i) => i + 1);
+    const pages = all.length <= keep ? all : withLast ? [...all.slice(0, keep - 1), all.at(-1)!] : all.slice(0, keep);
+    const cut = await pagesOf(bytes, pages);
+    return cut && { bytes: cut, pages };
+  } catch {
+    return undefined;
+  }
+}
+
+/** Whether a PDF is encrypted. The marker is never inside a compressed part. */
+const isEncrypted = (bytes: Buffer): boolean => bytes.includes('/Encrypt', 0, 'latin1');
+
 /** The first pages of a PDF, or all of it when it is short or will not be cut. */
 async function firstPages(bytes: Buffer): Promise<Buffer> {
   const first = Array.from({ length: PAGES_TO_LOOK_AT }, (_, i) => i + 1);
@@ -234,13 +258,16 @@ async function attach(bytes: Buffer, mimeType: string): Promise<Part | undefined
   };
 }
 
-/** Says what a file holds, or undefined when it could not be looked at. */
+/**
+ * Says what a file holds, or undefined when it could not be looked at. 'locked'
+ * is a PDF nobody can open without its password, as downloaded Aadhaars are.
+ */
 export async function identifyFile(file: {
   bytes: Buffer;
   mimeType: string;
   filename?: string;
   caption?: string;
-}): Promise<FilePart[] | undefined> {
+}): Promise<FilePart[] | 'locked' | undefined> {
   const mimeType = file.mimeType.split(';')[0]!.trim().toLowerCase();
   if (!file.bytes.length) return undefined;
 
@@ -266,6 +293,10 @@ export async function identifyFile(file: {
     });
     return partsFrom(sorted?.documents);
   } catch (err) {
+    // Some encrypted PDFs open without a password, and those were read above.
+    if ((err as { status?: number }).status === 400 && mimeType === PDF && isEncrypted(file.bytes)) {
+      return 'locked';
+    }
     logger.warn({ err, mimeType }, 'could not look at a file to say what it is');
     return undefined;
   }

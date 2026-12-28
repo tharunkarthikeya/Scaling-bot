@@ -47,7 +47,10 @@ export async function purgeCandidateData(waId: string): Promise<PurgeResult> {
   const storageKeys = new Set<string>();
   for (const record of [candidateDocs, businessDocs]) {
     if (!record) continue;
-    for (const upload of flattenUploads(record)) storageKeys.add(upload.storageKey);
+    for (const upload of flattenUploads(record)) {
+      storageKeys.add(upload.storageKey);
+      if (upload.ocr?.short) storageKeys.add(upload.ocr.short.storageKey);
+    }
   }
   for (const row of ingestion) if (row.storageKey) storageKeys.add(row.storageKey);
 

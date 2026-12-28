@@ -725,6 +725,8 @@ const LEADS: Partial<Record<Reason, Localised>> = {
   voice: copy.VOICE_NOT_UNDERSTOOD,
   busy: copy.BUSY_TRY_AGAIN,
   saved: copy.FILE_SAVED,
+  locked: copy.DOCUMENT_LOCKED,
+  not_a_document: copy.FILE_NOT_A_DOCUMENT,
   late: copy.CONTINUE_BELOW,
 };
 
@@ -2077,6 +2079,8 @@ interface Ingested {
   insteadOf?: string;
   /** Too blurred to say what it is, and nothing says what it was meant to be. */
   unclear?: boolean;
+  /** Nothing can be read from it, whatever it was meant to be. */
+  problem?: 'locked' | 'not_a_document';
   /** What else was in the same file, and has been filed on its own. */
   also?: string[];
   /** The file was looked at, so `docType` is what it is and not a guess. */
@@ -2089,15 +2093,20 @@ interface Filing {
   pages: number[];
 }
 
-interface Decision extends Pick<Ingested, 'insteadOf' | 'unclear' | 'seen'> {
+interface Decision extends Pick<Ingested, 'insteadOf' | 'unclear' | 'seen' | 'problem'> {
   docType: string;
   /** Pages of it, when the file holds something else as well. */
   pages?: number[];
+  /** Keep the file whole all the same. */
+  whole?: boolean;
   also?: Filing[];
 }
 
 /** The documents the flow asks for, and so can be sent something else instead of. */
 const WANTED_DOCUMENTS: ReadonlySet<string> = new Set(['cv', 'passport', 'aadhaar', 'aadhaar_back']);
+
+/** Files that cannot be a document. A video was once filed as somebody's CV. */
+const NOT_A_DOCUMENT = /^(video|audio)\/|zip|rar|7z|spreadsheet|ms-excel|presentation|powerpoint|android/i;
 
 /**
  * Decides what an inbound file is, by looking at it.
@@ -2131,6 +2140,15 @@ async function decideDocType(
   // A business contact's files are for a person to look at, and go to nobody else.
   if (!TUNABLES.identifyFiles || candidate.enquiry === 'b2b') return { docType: guess };
 
+  const wanted = documentNamedOrAsked(candidate, hints);
+
+  // A video of their work is welcome. It is only a problem where it was sent for
+  // a document.
+  if (msg.type === 'video' || NOT_A_DOCUMENT.test(file.mimeType)) {
+    const instead = wanted && WANTED_DOCUMENTS.has(wanted);
+    return { docType: 'certificate', ...(instead ? { problem: 'not_a_document' } : {}) };
+  }
+
   const bytes = await readFile(file.storageKey).catch((err: unknown) => {
     logger.warn({ err, waId: candidate.waId }, 'a stored file could not be opened to say what it is');
     return undefined;
@@ -2143,9 +2161,11 @@ async function decideDocType(
       filename: msg.filename,
       caption: msg.text,
     }));
-  const wanted = documentNamedOrAsked(candidate, hints);
   logger.info({ waId: candidate.waId, parts, wanted, guess }, 'looked at a file to say what it is');
 
+  // Kept beside the slot and not in it: a card that was read already stays the
+  // card on file, and one that was asked for is still asked for.
+  if (parts === 'locked') return { docType: 'certificate', problem: 'locked' };
   if (parts && parts.length > 1) return decideBundle(candidate, parts, wanted);
   const kind = parts?.[0]?.kind;
 
@@ -2200,7 +2220,8 @@ function decideBundle(
 
   return {
     docType: slotFor(main!.kind),
-    ...(withCv ? {} : { pages: main!.pages }),
+    pages: main!.pages,
+    whole: withCv,
     also,
     seen: true,
   };
@@ -2263,16 +2284,18 @@ async function ingestDocument(candidate: CandidateDoc, msg: MessageDoc): Promise
   const {
     docType,
     pages,
+    whole,
     also = [],
     insteadOf,
     unclear,
+    problem,
     seen,
   } = await decideDocType(candidate, msg, {
     storageKey: stored.storageKey,
     mimeType: media.mimeType,
   });
   const bundled = also.length > 0;
-  const own = bundled && pages ? await cutOut(candidate, stored, media.mimeType, docType, pages) : stored;
+  const own = bundled && pages && !whole ? await cutOut(candidate, stored, media.mimeType, docType, pages) : stored;
 
   const now = new Date();
   const requirement = requirementFor(docType);
@@ -2297,6 +2320,7 @@ async function ingestDocument(candidate: CandidateDoc, msg: MessageDoc): Promise
       originalFilename: msg.filename,
       caption: msg.text,
       ...(bundled ? { fromBundle: true } : {}),
+      ...(whole && pages?.length ? { pages } : {}),
       ocr: { status: willOcr ? 'queued' : 'skipped' },
     },
   });
@@ -2385,6 +2409,7 @@ async function ingestDocument(candidate: CandidateDoc, msg: MessageDoc): Promise
     joinedBurst: joinedBurst && !bundled,
     insteadOf,
     unclear,
+    problem,
     seen,
     ...(bundled ? { also: also.map((part) => part.docType) } : {}),
   };
@@ -4714,6 +4739,10 @@ async function unusableUploadLead(
     return wrongDocumentLead(candidate, docType, outcome.looksLike);
   }
 
+  if (outcome.verdict === 'locked') {
+    return (await renderMessage(copy.DOCUMENT_LOCKED, candidate)).body;
+  }
+
   if (outcome.verdict === 'unreadable') {
     return (await renderMessage(copy.DOCUMENT_UNREADABLE, candidate)).body;
   }
@@ -4741,7 +4770,7 @@ async function unusableUploadLead(
 async function acknowledgeDocument(
   candidate: CandidateDoc,
   turn: Turn,
-  { docType, joinedBurst, insteadOf, unclear, also }: Ingested & { docType: string },
+  { docType, joinedBurst, insteadOf, unclear, problem, also }: Ingested & { docType: string },
 ): Promise<void> {
   // A further page of a document that is already being read.
   if (joinedBurst && GATED.has(docType)) {
@@ -4755,7 +4784,7 @@ async function acknowledgeDocument(
   // Ahead of the questions that come before files. It is kept, and the question
   // on their screen is still the one to answer.
   if (!candidate.consent?.given && candidate.enquiry !== 'b2b') {
-    await repeatOpen(candidate, turn, 'saved');
+    await repeatOpen(candidate, turn, problem ?? 'saved');
     return;
   }
 
@@ -4766,8 +4795,11 @@ async function acknowledgeDocument(
 
   // Not one of their documents at all, or nobody can tell. It is kept, and they
   // are told so with the question that is still waiting.
-  if (insteadOf || unclear) {
-    const lead = insteadOf
+  if (insteadOf || unclear || problem) {
+    const reason = problem ?? 'wrong_file';
+    const lead = problem
+      ? (await renderMessage(LEADS[problem]!, candidate)).body
+      : insteadOf
       ? (
           await renderMessage(copy.DOCUMENT_WRONG_TYPE, candidate, {
             document: (
@@ -4778,9 +4810,9 @@ async function acknowledgeDocument(
       : (await renderMessage(copy.DOCUMENT_UNREADABLE, candidate)).body;
     const open = candidate.currentStep ?? '';
     const step = stepById(open);
-    if (step) await repeatQuestion(candidate, step, turn, 'wrong_file', lead);
+    if (step) await repeatQuestion(candidate, step, turn, reason, lead);
     else {
-      await sayOnce(candidate, turn, open, 'wrong_file', () =>
+      await sayOnce(candidate, turn, open, reason, () =>
         reply(candidate, { kind: 'text', body: lead }),
       );
     }
@@ -4909,7 +4941,7 @@ export interface DocumentOutcome {
    * Optional so callers with nothing to report (a skipped extraction) can omit
    * it; absent behaves as the generic "pages missing or unclear" re-ask.
    */
-  verdict?: 'ok' | 'pages' | 'unreadable' | 'empty' | 'wrong_document';
+  verdict?: 'ok' | 'pages' | 'unreadable' | 'empty' | 'wrong_document' | 'locked' | 'for_staff';
   /** Plain-language problems, for the candidate-facing re-ask. */
   problems: string[];
   missingPages?: number[];
@@ -4967,7 +4999,7 @@ export async function markSlotFromOcr(
 export function slotStatusFor(ocr: UploadOcr | undefined): DocumentStatus {
   if (!ocr) return 'pending';
   if (ocr.status === 'queued' || ocr.status === 'running') return 'ocr_queued';
-  if (ocr.status === 'failed') return 'ocr_failed';
+  if (ocr.status === 'failed') return ocr.completeness?.complete === false ? 'incomplete' : 'ocr_failed';
   if (ocr.status === 'skipped') return 'received';
   if (ocr.completeness && !ocr.completeness.complete) return 'incomplete';
   if (ocr.needsReview) return 'needs_review';
@@ -5318,7 +5350,7 @@ export async function resumeAfterDocument(
   if (docType === 'cv') {
     // The file itself satisfies the CV step. A partial extraction only means
     // that the unanswered profile fields must be collected in chat.
-    if (outcome.complete || candidate.documents.cv?.documentId) {
+    if (outcome.verdict !== 'locked' && (outcome.complete || candidate.documents.cv?.documentId)) {
       await askNextQuestion(candidate, undefined, asking);
       return;
     }
@@ -5335,7 +5367,9 @@ export async function resumeAfterDocument(
 
     await askNextQuestion(
       candidate,
-      await wrongDocumentLead(candidate, 'cv', outcome.looksLike),
+      outcome.verdict === 'locked'
+        ? await unusableUploadLead(candidate, 'cv', outcome)
+        : await wrongDocumentLead(candidate, 'cv', outcome.looksLike),
       asking,
     );
     return;
@@ -5403,7 +5437,16 @@ export async function resumeAfterDocument(
   const received = docType === 'passport' ? copy.PASSPORT_RECEIVED : copy.AADHAAR_RECEIVED;
   // Named already when the file came in, if it held other documents too.
   const upload = uploadId && (await findUpload(candidate.waId, docType, uploadId));
-  const lines = upload?.fromBundle ? [] : [await leadText(candidate, received)];
+  const lines: string[] = [];
+  if (outcome.verdict === 'for_staff') {
+    lines.push(
+      (
+        await renderMessage(copy.DOCUMENT_FOR_STAFF, candidate, {
+          document: await documentNames(candidate, [docType]),
+        })
+      ).body,
+    );
+  } else if (!upload?.fromBundle) lines.push(await leadText(candidate, received));
   if (validity) {
     lines.push(
       (

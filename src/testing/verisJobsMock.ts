@@ -12,6 +12,8 @@
  *   anything.pdf            queued -> running -> succeeded
  *   fail-terminal.pdf       queued -> running -> failed, retryable: false
  *   fail-retryable.pdf      queued -> running -> failed, retryable: true
+ *   locked.pdf              failed with pdf_password_protected
+ *   too-long-2.pdf          failed with pdf_resource_limit until 2 pages or fewer are sent
  *   never.pdf               queued -> running -> running -> ... forever
  *   malformed.pdf           succeeded with a result nothing can normalise
  *   nonindian.pdf           succeeded with a non-Indian passport nationality
@@ -172,6 +174,8 @@ function behaviourOf(filename: string): string {
   if (/queuefull/i.test(filename)) return 'queuefull';
   if (/fail-terminal/i.test(filename)) return 'fail-terminal';
   if (/fail-retryable/i.test(filename)) return 'fail-retryable';
+  if (/locked/i.test(filename)) return 'locked';
+  if (/too-long/i.test(filename)) return 'too-long';
   if (/never/i.test(filename)) return 'never';
   if (/malformed/i.test(filename)) return 'malformed';
   if (/nonindian/i.test(filename)) return 'nonindian';
@@ -239,6 +243,13 @@ function advance(job: Job): void {
     job.status = 'failed';
     job.attempts = job.max_attempts;
     job.error = { code: 'unreadable_document', message: 'could not read', retryable: false };
+    return;
+  }
+  if (job.behaviour === 'locked' || job.behaviour === 'too-long') {
+    job.status = 'failed';
+    job.attempts = job.max_attempts;
+    const code = job.behaviour === 'locked' ? 'pdf_password_protected' : 'pdf_resource_limit';
+    job.error = { code, message: code, retryable: false };
     return;
   }
   if (job.behaviour === 'fail-retryable') {
@@ -363,6 +374,10 @@ export function handleJobsRoute(req: IncomingMessage, res: ServerResponse, pathn
         return;
       }
 
+      // The pages sent are named in the key, and are otherwise all of them.
+      const sentPages = /\/pages-([\d-]+)$/.exec(idem ?? '')?.[1]?.split('-').length ?? Infinity;
+      const limit = Number(/too-long-(\d+)/i.exec(filename ?? '')?.[1] ?? 0);
+
       const job: Job = {
         job_id: `job_mock_${++sequence}`,
         mode: mode ?? 'resume',
@@ -373,7 +388,7 @@ export function handleJobsRoute(req: IncomingMessage, res: ServerResponse, pathn
         replay_count: 0,
         submitted_at: new Date().toISOString(),
         polls: 0,
-        behaviour,
+        behaviour: behaviour === 'too-long' && sentPages <= limit ? 'succeed' : behaviour,
       };
 
       jobs.set(job.job_id, job);

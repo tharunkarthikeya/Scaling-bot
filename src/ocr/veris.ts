@@ -32,13 +32,15 @@ import {
   serviceStillWorking,
   shouldRetryFailedJob,
   submitOcrJob,
+  VerisJobError_,
   type JobResponse,
 } from './jobs.js';
-import { readFile } from '../storage/index.js';
+import { readFile, saveFile } from '../storage/index.js';
 import { queue, withCandidateLock } from '../queue/index.js';
 import { TUNABLES } from '../conversation/rules.js';
 import { aadhaarFullyRead, requirementFor } from '../conversation/checklist.js';
 import { looksLikeJobPoster } from '../conversation/poster.js';
+import { shorterCopy } from '../conversation/filetype.js';
 import { looksLikeAdvertText } from '../conversation/checklist.js';
 import {
   acknowledgeJobPoster,
@@ -136,7 +138,16 @@ export interface OcrOutcome {
   };
 }
 
-export type CompletenessVerdict = 'ok' | 'pages' | 'unreadable' | 'empty' | 'wrong_document';
+export type CompletenessVerdict =
+  | 'ok'
+  | 'pages'
+  | 'unreadable'
+  | 'empty'
+  | 'wrong_document'
+  /** A PDF that needs a password. */
+  | 'locked'
+  /** The reader failed, not the file: kept, and left to staff. */
+  | 'for_staff';
 
 /* ------------------------------------------------------------------ */
 /* Normalisation — one branch per response shape                       */
@@ -1687,7 +1698,10 @@ async function settleBurst(params: {
     // on with "received, a person will check it". This page did read, so its
     // details are filed — and nothing more is said about a document the
     // candidate has already been thanked for.
-    if (held.ocr?.status === 'failed') return { kind: 'promote', upload: self, quiet: true };
+    if (held.ocr?.status === 'failed') {
+      // Unless the file was at fault, and they have been asked for it again.
+      return { kind: 'promote', upload: self, quiet: held.ocr.completeness?.complete !== false };
+    }
     return { kind: 'drop' };
   }
 
@@ -2168,9 +2182,13 @@ async function applySuccessfulExtraction(params: {
 /**
  * An extraction that will not produce a verdict.
  *
- * The file is on disk; what failed is our reading of it. A failed extraction is
- * a review task, not a reason to make the candidate photograph their passport
- * again — so the upload is acknowledged and staff pick it up.
+ * The file is on disk; what failed is our reading of it. When the service is at
+ * fault that is a review task, not a reason to make the candidate photograph
+ * their passport again: they are told that it is saved and staff will check it.
+ *
+ * When the file is at fault (`fault`: locked, damaged, too much for the reader)
+ * it is asked for again like any other unreadable one. It used to be answered
+ * "Passport received", and the registration finished with nothing read off it.
  */
 async function applyFailedExtraction(params: {
   waId: string;
@@ -2178,8 +2196,16 @@ async function applyFailedExtraction(params: {
   uploadId: ObjectId;
   candidateId: ObjectId;
   error: string;
+  fault?: 'locked' | 'empty';
 }): Promise<void> {
-  const { waId, docType, uploadId, candidateId } = params;
+  const { waId, docType, uploadId, candidateId, fault } = params;
+  const completeness = fault
+    ? { complete: false, verdict: fault, problems: [params.error] }
+    : {
+        complete: true,
+        verdict: 'for_staff' as const,
+        problems: ['extraction failed; needs a manual check'],
+      };
 
   // Read before the write below. A backfill that fails again leaves the
   // conversation where the first failure already put it.
@@ -2190,6 +2216,7 @@ async function applyFailedExtraction(params: {
     'ocr.finishedAt': new Date(),
     'ocr.error': params.error,
     'ocr.needsReview': true,
+    ...(fault ? { 'ocr.completeness': completeness } : {}),
     'ocr.claimedAt': undefined,
   });
 
@@ -2202,9 +2229,12 @@ async function applyFailedExtraction(params: {
       docType,
       uploadId,
       usable: false,
-      failed: true,
+      failed: !fault,
     });
 
+    if (decision.kind === 'wait') {
+      await updateUpload(waId, docType, uploadId, { 'ocr.heldAt': new Date() });
+    }
     if (decision.kind === 'drop' || decision.kind === 'wait') {
       logger.info(
         { waId, docType, uploadId: uploadId.toHexString() },
@@ -2237,14 +2267,12 @@ async function applyFailedExtraction(params: {
       }
     }
 
-    await markSlotFromOcr(candidateId, docType, 'ocr_failed');
+    // Asked for again even if it is not now: before the consent, or while staff
+    // are answering. A CV that will not read is only read to save them questions.
+    const again = !!fault && (docType !== 'cv' || fault === 'locked');
+    await markSlotFromOcr(candidateId, docType, again ? 'incomplete' : 'ocr_failed');
     if (quiet) return;
-    await resumeAfterDocument(
-      candidateId,
-      docType,
-      { complete: true, verdict: 'ok', problems: ['extraction failed; needs a manual check'] },
-      uploadId,
-    );
+    await resumeAfterDocument(candidateId, docType, completeness, uploadId);
   });
 }
 
@@ -2293,7 +2321,8 @@ async function submitExtraction(params: {
   const { waId, docType, uploadId, candidateId, extractor, doc } = params;
   const attempts = (doc.ocr?.attempts ?? 0) + 1;
 
-  const buffer = await readFile(doc.storageKey);
+  const short = doc.ocr?.short;
+  const buffer = await readFile(short?.storageKey ?? doc.storageKey);
   const inspection = inspectUpload(buffer, doc.mimeType, {
     countPages: extractor === 'passport' && !doc.fromBundle,
   });
@@ -2320,6 +2349,7 @@ async function submitExtraction(params: {
     wamid: wamidOf(doc),
     mediaId: doc.mediaId,
     extractor,
+    pages: short?.pages,
   });
 
   try {
@@ -2390,6 +2420,13 @@ async function submitExtraction(params: {
     // idempotency key, so a request that actually succeeded before the response
     // was lost cannot produce a second job.
     const message = err instanceof Error ? err.message : String(err);
+
+    // Refused for what it is. The same bytes will be refused again.
+    if (err instanceof VerisJobError_ && [400, 413, 415, 422].includes(err.status)) {
+      logger.error({ waId, docType, status: err.status }, 'the reader refused the file');
+      await applyFailedExtraction({ waId, docType, uploadId, candidateId, error: message, fault: 'empty' });
+      return;
+    }
 
     if (attempts >= config.INGESTION_MAX_ATTEMPTS) {
       logger.error({ waId, docType, attempts, err }, 'ocr submission exhausted its attempts');
@@ -2565,6 +2602,13 @@ async function pollExtraction(params: {
     }
   }
 
+  if (
+    job.error?.code === 'pdf_resource_limit' &&
+    (await readFewerPages({ waId, docType, uploadId, extractor, doc }))
+  ) {
+    return;
+  }
+
   logger.error(
     { ...common, code: job.error?.code, retryable: job.error?.retryable },
     'ocr job failed',
@@ -2584,7 +2628,59 @@ async function pollExtraction(params: {
     uploadId,
     candidateId,
     error: job.error ? `${job.error.code}: ${job.error.message}` : 'extraction failed',
+    // An error the service calls permanent is about the file. Anything else is
+    // about the service, and sending the file again would not help.
+    ...(job.error?.retryable === false || job.error?.code.startsWith('pdf_')
+      ? { fault: job.error.code === 'pdf_password_protected' ? 'locked' : 'empty' }
+      : {}),
   });
+}
+
+/** How many pages to try when the whole file is too much for the reader. */
+const FEWER_PAGES = [4, 2];
+
+/**
+ * Queues the same upload again with only the pages that matter.
+ *
+ * A CV says who somebody is on its first pages. A passport has the photo page at
+ * the front and the address on the last. False when there is nothing shorter
+ * left to try.
+ */
+async function readFewerPages(params: {
+  waId: string;
+  docType: string;
+  uploadId: ObjectId;
+  extractor: Extractor;
+  doc: DocumentUpload;
+}): Promise<boolean> {
+  const { waId, docType, uploadId, doc } = params;
+  if (!doc.mimeType.toLowerCase().includes('pdf')) return false;
+
+  const whole = await readFile(doc.storageKey);
+  for (const keep of FEWER_PAGES.filter((n) => n < (doc.ocr?.short?.keep ?? Infinity))) {
+    const cut = await shorterCopy(whole, keep, {
+      of: doc.pages,
+      withLast: params.extractor === 'passport',
+    });
+    if (!cut || cut.pages.join() === doc.ocr?.short?.pages.join()) continue;
+
+    const { storageKey } = await saveFile({ waId, docType, buffer: cut.bytes, mimeType: 'application/pdf' });
+    await updateUpload(waId, docType, uploadId, {
+      'ocr.short': { storageKey, pages: cut.pages, keep },
+      'ocr.status': 'queued',
+      'ocr.attempts': 0,
+      'ocr.jobId': undefined,
+      'ocr.statusUrl': undefined,
+      'ocr.nextPollAt': new Date(),
+      'ocr.claimedAt': undefined,
+    });
+    logger.info(
+      { waId, docType, uploadId: uploadId.toHexString(), pages: cut.pages },
+      'file too long for the reader; reading its main pages',
+    );
+    return true;
+  }
+  return false;
 }
 
 /**

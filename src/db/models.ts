@@ -921,6 +921,11 @@ export interface UploadOcr {
   /** Veris' own attempt counters, mirrored so the sweep can see them. */
   attempts?: number;
   maxAttempts?: number;
+  /**
+   * The few pages given to the reader when the whole file was too much for it.
+   * The upload itself keeps every page.
+   */
+  short?: { storageKey: string; pages: number[]; keep: number };
   /** Earliest the sweep may act on this upload again. */
   nextPollAt?: Date;
   /**
@@ -957,7 +962,7 @@ export interface UploadOcr {
   completeness?: {
     complete: boolean;
     /** Which re-ask an unusable upload earns. Absent on rows older than the field. */
-    verdict?: 'ok' | 'pages' | 'unreadable' | 'empty' | 'wrong_document';
+    verdict?: 'ok' | 'pages' | 'unreadable' | 'empty' | 'wrong_document' | 'locked' | 'for_staff';
     /** Plain-language problems to quote back to the candidate. */
     problems: string[];
     /** Page numbers to re-request, when the extractor can tell us. */
@@ -1038,6 +1043,8 @@ export interface DocumentUpload {
    * and its pages are all there were: none is asked for as missing.
    */
   fromBundle?: boolean;
+  /** The pages this document is on, when the file holds others and is kept whole. */
+  pages?: number[];
   ocr?: UploadOcr;
   createdAt: Date;
   updatedAt: Date;
