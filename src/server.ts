@@ -36,6 +36,7 @@ import { isRedirectLine } from './whatsapp/redirect.js';
 import { isSourcingWhatsAppNumber } from './ats/sourcingGuard.js';
 import { isBotSuppressedNumber } from './crm/suppression.js';
 import { relayToInbox } from './crm/inbox-relay.js';
+import { noteStaffReply } from './conversation/staff-pause.js';
 import { inboxHistoryFor, sendingLines } from './crm/inbox-history.js';
 import { isAttendanceStaffNumber } from './crm/attendance-staff.js';
 import { purgeCrmCandidateData } from './privacy/purge.js';
@@ -270,7 +271,16 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
       return res.code(503).send({ error: 'inbox relay failed' });
     }
 
-    const { messages: inbound, statuses } = parseWebhook(adira);
+    const { messages: inbound, staffEchoes, statuses } = parseWebhook(adira);
+
+    // Staff answered from the phone, so the bot stays out of that chat.
+    for (const echo of staffEchoes) {
+      await noteStaffReply(echo);
+      logger.info(
+        { waId: echo.waId, wamid: echo.wamid, phoneNumberId: echo.phoneNumberId },
+        'staff replied from the phone; the bot stays out of this chat',
+      );
+    }
 
     for (const msg of inbound) {
       // The official Groups API is not available to this deployment. Never let

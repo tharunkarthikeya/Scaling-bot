@@ -6,8 +6,9 @@
  * was not clear enough. `ocr/veris.ts` first tries the text the reader got back,
  * and asks here only when that decides nothing.
  *
- * Only a photo that has already failed as an ID, and shows none of an ID's
- * marks, is ever sent. The model sorts it and writes nothing: the reply is fixed
+ * `filetype.ts` looks at every file first and catches most posters. This is for
+ * one it could not look at: only a photo that has already failed as an ID, and
+ * shows none of an ID's marks, is sent from here. The model sorts it and writes nothing: the reply is fixed
  * text (`copy.JOB_POSTER_*`). Any failure, or any doubt, is "not a poster", which
  * leaves the candidate exactly where they would have been without this file.
  */

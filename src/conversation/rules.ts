@@ -384,6 +384,12 @@ export const TUNABLES = {
    */
   asideQuietMinutes: 10,
   /**
+   * Whether the model looks at every file a candidate sends and says what it is
+   * before it is filed (`filetype.ts`). Off, a file is named after its caption,
+   * its filename or the open question, which is how a CV became a passport.
+   */
+  identifyFiles: true,
+  /**
    * Whether a photo that fails as a passport or an Aadhaar is checked for being
    * a job poster before the candidate is asked for the document again.
    *
@@ -395,6 +401,17 @@ export const TUNABLES = {
   recogniseJobPosters: true,
   /** Whether the model may look at such a photo when its text decides nothing. */
   posterCheckWithModel: true,
+  /**
+   * Hours the bot stays out of a chat after staff answer it from the phone
+   * (`staff-pause.ts`). Long enough for a conversation to run over a working
+   * day, and over by the next morning.
+   */
+  staffPauseHours: 12,
+  /**
+   * A message from the phone this soon after the candidate's is the app's own
+   * Away or Greeting message, not a person.
+   */
+  autoReplySeconds: 5,
   /** Hours before a finished B2B enquiry is told again that it is finished. */
   submittedQuietHours: 12,
   /**

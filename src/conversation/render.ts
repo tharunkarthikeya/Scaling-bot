@@ -24,7 +24,9 @@ import {
   CONFIRM_HEADER,
   CONFIRM_LABELS,
   CONFIRM_QUESTION,
+  ONE_YEAR,
   render,
+  YEARS,
 } from './copy.js';
 import {
   disambiguationChoices,
@@ -637,9 +639,14 @@ async function countriesLine(candidate: CandidateDoc): Promise<string | undefine
     : named;
 }
 
+/** 1994-03-14 as people here write it. */
+const dayFirst = (iso: string): string => iso.replace(/^(\d{4})-(\d{2})-(\d{2}).*$/, '$3/$2/$1');
+
 async function passportLine(candidate: CandidateDoc): Promise<string | undefined> {
   const p = candidate.profile ?? {};
-  const status = await label(p.passportStatus, candidate, 'passport_status');
+  // Somebody who sent their passport was never asked whether they have one.
+  const held = documentSummary(candidate).received.includes('passport') ? 'yes' : undefined;
+  const status = await label(p.passportStatus ?? held, candidate, 'passport_status');
   if (!status) return undefined;
   return p.passportExpiry ? `${status} — ${p.passportExpiry}` : status;
 }
@@ -673,11 +680,15 @@ export async function renderConfirmation(candidate: CandidateDoc): Promise<Outbo
     typeof p.totalExperienceYears === 'number' ? Math.round(p.totalExperienceYears) : 0;
   const experience =
     wholeYears >= 1
-      ? `${wholeYears} ${wholeYears === 1 ? 'year' : 'years'}`
+      ? await say(wholeYears === 1 ? ONE_YEAR : YEARS, candidate, { years: String(wholeYears) })
       : await label(p.totalExperienceBand, candidate, 'total_experience');
 
   const rows: Array<[string, string | undefined]> = [
     [await say(CONFIRM_LABELS.name!, candidate), p.fullName],
+    // Read off a document and never asked for, so this is where a wrong one shows.
+    ...(p.dateOfBirth
+      ? [[await say(CONFIRM_LABELS.born!, candidate), dayFirst(p.dateOfBirth)] as [string, string]]
+      : []),
     [
       await say(CONFIRM_LABELS.skill!, candidate),
       (await label(p.primaryTrade, candidate, 'main_trade')) ?? p.currentOccupation,

@@ -170,6 +170,59 @@ export const CV_RECEIVED: Localised = {
   ml: 'CV കിട്ടി ✅ ഇപ്പോൾ ഞാൻ അത് പരിശോധിക്കുന്നു.',
 };
 
+/** The same from somebody registered, whose questions are all answered. */
+export const CV_UPDATED: Localised = {
+  en: 'CV received ✅',
+  ta: 'CV கிடைத்தது ✅',
+  hi: 'CV मिल गया ✅',
+  te: 'CV వచ్చింది ✅',
+  ml: 'CV കിട്ടി ✅',
+};
+
+/** One file with several documents in it. Each is read, and only a problem is mentioned again. */
+export const FILES_FOUND: Localised = {
+  en: 'Your file has: {{items}} ✅ I am checking them now.',
+  ta: 'உங்கள் கோப்பில் உள்ளவை: {{items}} ✅ இப்போது பார்க்கிறேன்.',
+  hi: 'आपकी फ़ाइल में ये मिले: {{items}} ✅ मैं इन्हें देख रहा हूँ।',
+  te: 'మీ ఫైల్‌లో ఉన్నవి: {{items}} ✅ ఇప్పుడు చెక్ చేస్తున్నాను.',
+  ml: 'നിങ്ങളുടെ ഫയലിൽ ഉള്ളത്: {{items}} ✅ ഇപ്പോൾ ഞാൻ അത് പരിശോധിക്കുന്നു.',
+};
+
+/** The welcome for somebody whose first message is their documents. They are applying. */
+export const WELCOME_WITH_FILES: Localised = {
+  en: 'Hi! Welcome to Adira Enterprises 👋\nI have saved what you sent: {{items}} ✅',
+  ta: 'வணக்கம்! அதிரா என்டர்பிரைசஸ்-க்கு வரவேற்கிறோம் 👋\nநீங்கள் அனுப்பியதைச் சேமித்துவிட்டேன்: {{items}} ✅',
+  hi: 'नमस्ते! अदिरा एंटरप्राइजेज में आपका स्वागत है 👋\nआपने जो भेजा, वह सेव कर लिया है: {{items}} ✅',
+  te: 'హాయ్! Adira Enterprises కి స్వాగతం 👋\nమీరు పంపినవి సేవ్ చేశాను: {{items}} ✅',
+  ml: 'ഹായ്! Adira Enterprises ലേക്ക് സ്വാഗതം 👋\nനിങ്ങൾ അയച്ചത് സേവ് ചെയ്തു: {{items}} ✅',
+};
+
+/** Above the welcome, for somebody whose first message is a job poster. */
+export const JOB_POSTER_HELLO: Localised = {
+  en: 'Thank you for sending this job ✅',
+  ta: 'இந்த வேலையை அனுப்பியதற்கு நன்றி ✅',
+  hi: 'यह नौकरी भेजने के लिए धन्यवाद ✅',
+  te: 'ఈ ఉద్యోగం పంపినందుకు ధన్యవాదాలు ✅',
+  ml: 'ഈ ജോലി അയച്ചതിന് നന്ദി ✅',
+};
+
+/** Experience in the confirmation summary. */
+export const YEARS: Localised = {
+  en: '{{years}} years',
+  ta: '{{years}} வருடங்கள்',
+  hi: '{{years}} साल',
+  te: '{{years}} సంవత్సరాలు',
+  ml: '{{years}} വർഷം',
+};
+
+export const ONE_YEAR: Localised = {
+  en: '1 year',
+  ta: '1 வருடம்',
+  hi: '1 साल',
+  te: '1 సంవత్సరం',
+  ml: '1 വർഷം',
+};
+
 /** Reply to tapping "Upload CV" — the button cannot open a file picker itself. */
 export const GO_AHEAD: Localised = {
   en: 'Go ahead — attach the file here and send it.',
@@ -502,6 +555,7 @@ export const CONFIRM_QUESTION: Localised = {
 
 export const CONFIRM_LABELS: Record<string, Localised> = {
   name: { en: 'Name', ta: 'பெயர்', hi: 'नाम', te: 'పేరు', ml: 'പേര്' },
+  born: { en: 'Date of birth', ta: 'பிறந்த தேதி', hi: 'जन्म तिथि', te: 'పుట్టిన తేదీ', ml: 'ജനന തീയതി' },
   skill: { en: 'Current skill', ta: 'தற்போதைய திறமை', hi: 'मौजूदा स्किल', te: 'ప్రస్తుత స్కిల్', ml: 'ഇപ്പോഴത്തെ സ്കിൽ' },
   experience: { en: 'Experience', ta: 'அனுபவம்', hi: 'अनुभव', te: 'అనుభవం', ml: 'പരിചയം' },
   lookingFor: { en: 'Looking for', ta: 'தேடும் வேலை', hi: 'चाहिए', te: 'కావాల్సింది', ml: 'ആവശ്യമുള്ളത്' },

@@ -15,6 +15,7 @@ import {
   flattenUploads,
   messages,
   processedEvents,
+  staffReplies,
   storedDocuments,
 } from '../db/models.js';
 import { ingestionRows } from '../ingestion/ledger.js';
@@ -63,6 +64,7 @@ export async function purgeCandidateData(waId: string): Promise<PurgeResult> {
     b2bDocuments().deleteMany({ waId }),
     ingestionRows().deleteMany({ waId }),
     auditEvents().deleteMany({ waId }),
+    staffReplies().deleteMany({ _id: { $regex: `:${waId}$` } }),
     ...(wamids.size ? [processedEvents().deleteMany({ wamid: { $in: [...wamids] } })] : []),
   ]);
 

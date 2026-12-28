@@ -76,8 +76,14 @@ const {
 const { setModelClientForTests } = await import('./conversation/model.js');
 const { initialSlots } = await import('./conversation/checklist.js');
 const { dateFromReply } = await import('./conversation/cv.js');
+const { pagesOf, wordsInDocx } = await import('./conversation/filetype.js');
+const { languageWritten } = await import('./conversation/language.js');
+const { renderConfirmation } = await import('./conversation/render.js');
+const { PDFDocument } = await import('pdf-lib');
 const { asksForStaff } = await import('./conversation/interpret.js');
 const { TUNABLES } = await import('./conversation/rules.js');
+const { noteStaffReply } = await import('./conversation/staff-pause.js');
+const { parseWebhook } = await import('./whatsapp/parse.js');
 const { processOcrJob, sweepRunningExtractions } = await import('./ocr/veris.js');
 const copy = await import('./conversation/copy.js');
 
@@ -93,6 +99,10 @@ let scripted: Record<string, unknown> = { classification: 'unclear' };
 let modelCalls: string[] = [];
 /** What the model says a photo is (`conversation/poster.ts`). 'throw' fails the call. */
 let photoKind = 'identity_document';
+/** What the model says a file is (`conversation/filetype.ts`). 'none' is no usable answer. */
+let fileKind = 'none';
+/** The same for a file with several documents in it. */
+let fileParts: Array<{ kind: string; pages: number[] }> | undefined;
 
 setModelClientForTests({
   chat: {
@@ -101,8 +111,15 @@ setModelClientForTests({
         const name = req.tools?.[0]?.function.name ?? 'text';
         modelCalls.push(name);
         if (name === 'sort_photo' && photoKind === 'throw') throw new Error('model refused the request');
+        if (name === 'sort_file' && fileKind === 'throw') throw new Error('model refused the request');
         const args =
-          name === 'interpret' ? scripted : name === 'sort_photo' ? { kind: photoKind } : { kind: 'no_answer' };
+          name === 'interpret'
+            ? scripted
+            : name === 'sort_photo'
+              ? { kind: photoKind }
+              : name === 'sort_file'
+                ? { documents: fileParts ?? [{ kind: fileKind, pages: [1] }] }
+                : { kind: 'no_answer' };
         return {
           choices: [
             {
@@ -130,6 +147,8 @@ async function check(name: string, fn: () => Promise<void> | void): Promise<void
   scripted = { classification: 'unclear' };
   modelCalls = [];
   photoKind = 'identity_document';
+  fileKind = 'none';
+  fileParts = undefined;
   try {
     await fn();
     passed++;
@@ -995,6 +1014,416 @@ await check('a question nothing approved answers gets the menu, not a rejection'
   assert.ok(says(sent, copy.CANNOT_ANSWER), all(sent));
   assert.equal(sent[0]!.step, 'menu:returning');
   assert.deepEqual(await say(waId, 'and how is the food there'), [], 'said again at once');
+});
+
+/* ------------------------------------------------------------------ */
+
+console.log('\nwhat a file is');
+
+const file = (filename: string, more: Incoming = {}): Incoming => ({
+  type: 'document',
+  mediaId: `FILE-${++serial}`,
+  mimeType: 'application/pdf',
+  filename,
+  ...more,
+});
+
+const filed = async (waId: string, docType: string): Promise<boolean> =>
+  !!(await record(waId)).documents?.[docType]?.documentId;
+
+await check('one CV sent twice while updating is a CV, never a passport or an Aadhaar', async () => {
+  fileKind = 'cv';
+  const { waId } = await registered({
+    documents: { ...initialSlots(), cv: { ...initialSlots().cv!, status: 'ocr_done', askedCount: 1 } },
+    currentStep: 'menu:update',
+  });
+  const sent = await inbound(waId, file('javed shaikh.pdf'));
+  assert.equal(sent.length, 1, all(sent));
+  assert.ok(says(sent, copy.CV_UPDATED), all(sent));
+  assert.deepEqual(await inbound(waId, file('javed shaikh.pdf')), [], 'said again at once');
+  assert.ok(await filed(waId, 'cv'));
+  assert.ok(!(await filed(waId, 'passport')), 'the CV was filed as the passport');
+  assert.ok(!(await filed(waId, 'aadhaar')), 'the CV was filed as the Aadhaar');
+});
+
+await check('a job poster sent for the CV is a job, with its own words under it', async () => {
+  fileKind = 'job_poster';
+  const { waId } = await seed({ currentStep: 'cv', documents: initialSlots() });
+  const sent = await inbound(waId, photo({ text: 'May i know the SC?' }));
+  assert.equal(sent.length, 1, all(sent));
+  assert.ok(says(sent, copy.JOB_POSTER_APPLY), all(sent));
+  assert.ok(!says(sent, copy.CV_RECEIVED), all(sent));
+  assert.ok(await filed(waId, 'job_poster'));
+  assert.ok(!(await filed(waId, 'cv')), 'the poster was filed as the CV');
+});
+
+await check('what a file shows beats its name and the open question', async () => {
+  for (const [kind, name] of [['cv', 'passport.pdf'], ['passport', 'my cv.pdf'], ['aadhaar', 'cv.pdf']] as const) {
+    fileKind = kind;
+    const { waId } = await seed({ ...AT_PASSPORT, documents: initialSlots() });
+    await inbound(waId, file(name));
+    for (const slot of ['cv', 'passport', 'aadhaar']) {
+      assert.equal(await filed(waId, slot), slot === kind, `${name} showing a ${kind}: ${slot}`);
+    }
+  }
+});
+
+await check('something else sent for the passport is said not to be one, once', async () => {
+  fileKind = 'other';
+  const { waId } = await seed(AT_PASSPORT);
+  const sent = await inbound(waId, photo());
+  assert.equal(sent.length, 1, all(sent));
+  assert.ok(sent[0]!.text.startsWith('That does not look like a passport.'), all(sent));
+  assert.equal(sent[0]!.step, 'passport_upload');
+  assert.ok(!(await filed(waId, 'passport')));
+  assert.deepEqual(await inbound(waId, photo()), [], 'said again at once');
+});
+
+await check('a blur nobody asked for is not given a name', async () => {
+  fileKind = 'unsure';
+  const { waId } = await registered({ currentStep: 'menu:update', documents: initialSlots() });
+  const sent = await inbound(waId, photo());
+  assert.equal(sent.length, 1, all(sent));
+  assert.ok(says(sent, copy.DOCUMENT_UNREADABLE), all(sent));
+  for (const slot of ['cv', 'passport', 'aadhaar']) assert.ok(!(await filed(waId, slot)), slot);
+});
+
+await check('when the model cannot look, the name and the open question decide as before', async () => {
+  fileKind = 'throw';
+  const { waId } = await seed(AT_PASSPORT);
+  await inbound(waId, photo());
+  assert.ok(await filed(waId, 'passport'));
+  assert.ok(modelCalls.includes('sort_file'));
+});
+
+await check("a business contact's files are never shown to the model", async () => {
+  fileKind = 'cv';
+  const { waId, _id } = await seed();
+  const row = await candidates().findOne({ _id });
+  await candidates().deleteOne({ _id });
+  await b2bEnquiries().insertOne({
+    ...row!,
+    enquiry: 'b2b',
+    stage: 'B2B_PENDING',
+    currentStep: 'b2b_id_proof',
+    documents: initialSlots(),
+    profile: { b2bContactType: 'client', fullName: 'RAVI KUMAR' },
+  } as never);
+  await inbound(waId, photo());
+  assert.ok(!modelCalls.includes('sort_file'), 'an identity document of a client was sent to the model');
+});
+
+await check('the words of a Word file can be read, and a file that is not one is refused', () => {
+  const name = Buffer.from('word/document.xml');
+  const xml = Buffer.from('<w:p><w:t>RAVI KUMAR</w:t></w:p><w:p><w:t>Trailer driver</w:t></w:p>');
+  const local = Buffer.alloc(30);
+  local.writeUInt16LE(name.length, 26);
+  const central = Buffer.alloc(46);
+  central.writeUInt32LE(xml.length, 20);
+  central.writeUInt16LE(name.length, 28);
+  const end = Buffer.alloc(22);
+  end.write('PK\x05\x06', 0, 'latin1');
+  end.writeUInt16LE(1, 10);
+  end.writeUInt32LE(30 + name.length + xml.length, 16);
+  const words = wordsInDocx(Buffer.concat([local, name, xml, central, name, end]));
+  assert.match(words, /RAVI KUMAR\s+Trailer driver/);
+  assert.throws(() => wordsInDocx(Buffer.from('not a zip')));
+});
+
+await check('something unseen from somebody registered gets no reply, unless a file was asked for', async () => {
+  const quiet = await registered({ currentStep: 'menu:update' });
+  const odd = { type: 'other', rawType: 'unsupported' };
+  assert.deepEqual(
+    await during(quiet.waId, async () =>
+      handle(quiet.waId, await arrives(quiet.waId, odd), { waited: true }),
+    ),
+    [],
+  );
+  const asked = await registered({ currentStep: 'ask:certificate' });
+  const sent = await during(asked.waId, async () =>
+    handle(asked.waId, await arrives(asked.waId, odd), { waited: true }),
+  );
+  assert.equal(sent.length, 1, all(sent));
+});
+
+/* ------------------------------------------------------------------ */
+
+console.log('\nseveral documents in one file');
+
+const ALL_THREE = [
+  { kind: 'aadhaar', pages: [4, 5] },
+  { kind: 'cv', pages: [1] },
+  { kind: 'passport', pages: [2, 3] },
+];
+
+/** Reads everything that was filed, as the OCR worker would, and returns what was said. */
+async function readAll(waId: string, docTypes: string[]): Promise<Sent[]> {
+  const sent: Sent[] = [];
+  for (const docType of docTypes) {
+    const uploadId = (await record(waId)).documents?.[docType]?.documentId as ObjectId;
+    assert.ok(uploadId, `nothing was filed as the ${docType}`);
+    sent.push(...(await during(waId, () => read(waId, uploadId, docType))));
+  }
+  return sent;
+}
+
+await check('a CV, passport and Aadhaar in one file are three documents, named once', async () => {
+  fileParts = ALL_THREE;
+  const { waId } = await seed({ currentStep: 'cv', documents: initialSlots(), profile: { lookingForOverseasJob: true, countryPreference: 'any' } });
+  const sent = await inbound(waId, file('scan001.pdf'));
+  assert.equal(sent.length, 1, all(sent));
+  assert.ok(sent[0]!.text.startsWith('Your file has: CV, passport, Aadhaar card ✅'), all(sent));
+  for (const slot of ['cv', 'passport', 'aadhaar']) assert.ok(await filed(waId, slot), slot);
+
+  const after = await readAll(waId, ['cv', 'passport', 'aadhaar']);
+  assert.ok(!says(after, copy.PASSPORT_RECEIVED) && !says(after, copy.AADHAAR_RECEIVED), all(after));
+  assert.equal(after.length, 1, `more than the next question:\n${all(after)}`);
+  assert.ok(after[0]!.step, 'the next question is missing');
+  const { profile } = await record(waId);
+  assert.ok(profile?.passportNumber && profile?.aadhaarNumber && profile?.fullName, JSON.stringify(profile));
+});
+
+await check('a card behind a CV does not replace the one they sent by itself', async () => {
+  fileKind = 'passport';
+  const { waId } = await seed(AT_PASSPORT);
+  await inbound(waId, photo());
+  const uploadId = (await record(waId)).documents?.passport?.documentId as ObjectId;
+  assert.ok(uploadId);
+  await readAll(waId, ['passport']);
+  // The test media stub serves a one-page PDF, which counts as a partial one.
+  await candidates().updateOne({ waId }, { $set: { 'documents.passport.status': 'ocr_done' } });
+  const own = String((await record(waId)).documents?.passport?.documentId);
+  fileKind = 'none';
+  fileParts = ALL_THREE.slice(1);
+  const sent = await inbound(waId, file('my cv.pdf'));
+  assert.equal(String((await record(waId)).documents?.passport?.documentId), own);
+  assert.ok(says(sent, copy.CV_RECEIVED), all(sent));
+});
+
+await check("each document gets its own pages, and a file that cannot be cut stays whole", async () => {
+  const whole = await PDFDocument.create();
+  for (const width of [100, 200, 300, 400]) whole.addPage([width, 500]);
+  const bytes = Buffer.from(await whole.save());
+  const part = await PDFDocument.load((await pagesOf(bytes, [3, 2]))!);
+  assert.deepEqual(part.getPages().map((page) => page.getWidth()), [200, 300]);
+  for (const pages of [[], [9], [0], [1, 2, 3, 4]]) assert.equal(await pagesOf(bytes, pages), undefined);
+  assert.equal(await pagesOf(Buffer.from('not a pdf'), [1]), undefined);
+});
+
+console.log('\ndocuments as the first message');
+
+await check('they are named, not asked whether they are applying, and used after the consent', async () => {
+  fileParts = ALL_THREE;
+  const waId = nextWaId();
+  const first = await inbound(waId, file('documents.pdf'));
+  assert.equal(first.length, 1, all(first));
+  assert.ok(first[0]!.text.includes('I have saved what you sent: CV, passport, Aadhaar card ✅'), all(first));
+  assert.equal(first[0]!.step, 'language');
+  assert.deepEqual(await readAll(waId, ['cv', 'passport', 'aadhaar']), [], 'spoke before the consent');
+
+  const consent = await tap(waId, 'en', 'English');
+  assert.equal(consent[0]?.step, 'consent', all(consent));
+  const next = await tap(waId, 'yes', 'Yes');
+  assert.equal(next.length, 1, all(next));
+  const seen = [next[0]!.step];
+  assert.ok(!seen.includes('cv') && !seen.includes('full_name'), all(next));
+  assert.equal((await record(waId)).enquiry, 'apply');
+});
+
+await check('a job poster first is thanked for, above the welcome', async () => {
+  fileKind = 'job_poster';
+  const waId = nextWaId();
+  const sent = await inbound(waId, photo());
+  assert.equal(sent.length, 1, all(sent));
+  assert.ok(says(sent, copy.JOB_POSTER_HELLO) && says(sent, copy.WELCOME), all(sent));
+  assert.equal(sent[0]!.step, 'entry');
+});
+
+await check('a file nobody could look at changes nothing about the welcome', async () => {
+  const waId = nextWaId();
+  const sent = await inbound(waId, file('ravi.pdf'));
+  assert.equal(sent.length, 1, all(sent));
+  assert.ok(sent[0]!.text.startsWith(copy.WELCOME.en), all(sent));
+  assert.equal(sent[0]!.step, 'entry');
+});
+
+await check('the summary shows what the documents said, in their language, without the numbers', async () => {
+  const { waId } = await seed({
+    language: 'ta',
+    profile: {
+      ...COMPLETE,
+      passportStatus: undefined,
+      passportExpiry: '05/2031',
+      passportNumber: 'Z1234567',
+      dateOfBirth: '1994-03-14',
+      totalExperienceYears: 6,
+    },
+    documents: { ...noCv(), passport: { ...initialSlots().passport!, status: 'ocr_done' } },
+  });
+  const { body } = await renderConfirmation(await record(waId));
+  for (const part of ['14/03/1994', '05/2031', '6 வருடங்கள்']) assert.ok(body.includes(part), `${part}:\n${body}`);
+  assert.ok(!body.includes('Z1234567') && !/years/.test(body), body);
+});
+
+console.log('\nthe language they write in');
+
+const LANGUAGE = async (waId: string) => (await record(waId)).language;
+
+await check('is told from its script, from its words, and not from a name', () => {
+  for (const [text, language] of [
+    ['எனக்கு வேலை வேண்டும்', 'ta'],
+    ['मुझे काम चाहिए', 'hi'],
+    ['నాకు ఉద్యోగం కావాలి', 'te'],
+    ['എനിക്ക് ജോലി വേണം', 'ml'],
+    ['naan welder, velai venum', 'ta'],
+    ['mujhe dubai me kaam chahiye', 'hi'],
+    ['naaku job kavali', 'te'],
+    ['enikku joli venam', 'ml'],
+    ['what is the salary for this job', 'en'],
+    ['Ravi Kumar', undefined],
+    ['Madurai', undefined],
+    ['ok sir', undefined],
+    ['welder', undefined],
+    ['12/05/1994', undefined],
+    ['', undefined],
+  ] as const) {
+    assert.equal(languageWritten(text), language, text);
+  }
+});
+
+await check('"hi" first and Tamil after it is answered in Tamil', async () => {
+  const waId = nextWaId();
+  assert.ok(says(await say(waId, 'hi'), copy.WELCOME));
+  const sent = await say(waId, 'எனக்கு வேலை வேண்டும்');
+  assert.equal(await LANGUAGE(waId), 'ta');
+  assert.ok(sent.every((s) => /[஀-௿]/.test(s.text)), all(sent));
+});
+
+await check('a sentence in Tamil at the language question chooses Tamil', async () => {
+  const { waId } = await atConsent({
+    currentStep: 'language',
+    stage: 'LANGUAGE_PENDING',
+    languageChosen: undefined,
+    profile: { lookingForOverseasJob: true },
+  });
+  const sent = await say(waId, 'எனக்கு வேலை வேண்டும்');
+  assert.equal(sent.length, 1, all(sent));
+  assert.equal(sent[0]!.step, 'consent', all(sent));
+  const after = await record(waId);
+  assert.ok(after.language === 'ta' && after.languageChosen);
+});
+
+await check('Hindi typed after choosing English is answered in Hindi, and English again in English', async () => {
+  const { waId } = await registered();
+  const hindi = await say(waId, 'mujhe apna status dekhna hai, kab milega');
+  assert.equal(await LANGUAGE(waId), 'hi');
+  assert.ok(hindi.length && hindi.every((s) => /[ऀ-ॿ]/.test(s.text)), all(hindi));
+  await say(waId, 'what is the status of my application');
+  assert.equal(await LANGUAGE(waId), 'en');
+});
+
+await check('English words do not undo a language they chose, nor do taps and adverts', async () => {
+  const { waId } = await registered({ language: 'ta' });
+  await say(waId, 'what is the status of my application');
+  assert.equal(await LANGUAGE(waId), 'ta');
+  const english = await registered();
+  await inbound(english.waId, { type: 'interactive', text: 'हिंदी में', replyId: 'whatever' });
+  assert.equal(await LANGUAGE(english.waId), 'en');
+});
+
+/* ------------------------------------------------------------------ */
+
+console.log('\nstaff answering from the phone');
+
+const HOUR = 60;
+const staffTyped = (waId: string, at = new Date(), phoneNumberId = LINE): Promise<void> =>
+  noteStaffReply({ wamid: `wamid.staff${++serial}`, waId, timestamp: at, phoneNumberId });
+
+await check('the bot says nothing under a staff reply, and is back the next day', async () => {
+  const { waId } = await seed();
+  await staffTyped(waId, minutesAgo(5));
+  assert.deepEqual(await say(waId, 'ok sir, what is the salary?'), []);
+  assert.deepEqual(await say(waId, 'when can I come'), []);
+  assert.equal((await record(waId)).currentStep, 'location');
+
+  const other = await seed();
+  await staffTyped(other.waId, minutesAgo((TUNABLES.staffPauseHours + 1) * HOUR));
+  assert.ok((await say(other.waId, 'what is this')).length, 'the pause never ended');
+});
+
+await check('a file sent to staff is filed and read without a word', async () => {
+  fileKind = 'aadhaar';
+  const { waId } = await seed();
+  await staffTyped(waId, minutesAgo(5));
+  assert.deepEqual(await inbound(waId, photo()), []);
+  assert.ok(await filed(waId, 'aadhaar'));
+  assert.deepEqual(await readAll(waId, ['aadhaar']), []);
+  assert.ok((await record(waId)).profile?.aadhaarNumber, 'the card was not read');
+});
+
+await check('staff answering while the bot is at work stops what it was about to say', async () => {
+  fileKind = 'aadhaar';
+  const { waId } = await seed();
+  await inbound(waId, photo());
+  await staffTyped(waId, new Date(Date.now() + 10_000));
+  assert.deepEqual(await readAll(waId, ['aadhaar']), []);
+});
+
+await check("a tap on the bot's own button brings it back", async () => {
+  const { waId } = await atEducation();
+  await staffTyped(waId, minutesAgo(5));
+  assert.ok((await tap(waId, 'class_12', '12th')).length, 'the tap was ignored');
+  assert.ok((await record(waId)).profile?.education);
+  assert.ok((await say(waId, 'what is this')).length, 'still quiet after the tap');
+});
+
+await check("the phone's own away message does not silence the bot", async () => {
+  const { waId } = await seed();
+  const asked = minutesAgo(5);
+  await appendTurn({ waId, direction: 'inbound', wamid: `wamid.away${++serial}`, type: 'text', text: 'hello', at: asked } as never);
+  await staffTyped(waId, new Date(asked.getTime() + 1000));
+  assert.ok((await say(waId, 'hello?')).length, 'an away message silenced the bot');
+
+  // Nor does one hide the reply a person typed before it.
+  const both = await seed();
+  await staffTyped(both.waId, minutesAgo(20));
+  await appendTurn({ waId: both.waId, direction: 'inbound', wamid: `wamid.away${++serial}`, type: 'text', text: 'hello', at: asked } as never);
+  await staffTyped(both.waId, new Date(asked.getTime() + 1000));
+  assert.deepEqual(await say(both.waId, 'hello?'), []);
+});
+
+await check('only the number staff answered on goes quiet', async () => {
+  const { waId } = await seed();
+  await staffTyped(waId, minutesAgo(5), 'LINE-B');
+  assert.ok((await say(waId, 'what is this')).length);
+});
+
+await check('somebody staff wrote to first is not welcomed over them', async () => {
+  const waId = nextWaId();
+  await staffTyped(waId, minutesAgo(5));
+  assert.deepEqual(await say(waId, 'hi'), []);
+});
+
+await check('no reminder goes out under staff, and it is still owed', async () => {
+  const { waId } = await seed({ lastInboundAt: minutesAgo(11 * HOUR) });
+  await staffTyped(waId, minutesAgo(5));
+  const noon = new Date();
+  noon.setUTCHours(7, 0, 0, 0);
+  await sendReminders(50, noon);
+  assert.equal((await record(waId)).reminderSentAt, undefined);
+});
+
+await check('what is typed on the phone is told from reactions and groups', () => {
+  const echo = (more: object) => ({ from: '919884447455', to: '919000000001', id: 'wamid.E', timestamp: '1767000000', type: 'text', text: { body: 'yes' }, ...more });
+  const { staffEchoes, messages: inboundMessages } = parseWebhook({
+    object: 'whatsapp_business_account',
+    entry: [{ id: 'W', changes: [{ field: 'smb_message_echoes', value: {
+      metadata: { phone_number_id: 'LINE-A' },
+      message_echoes: [echo({}), echo({ type: 'reaction' }), echo({ type: 'revoke' }), echo({ group_id: 'g' }), echo({ to: undefined })],
+    } }] }],
+  });
+  assert.equal(inboundMessages.length, 0);
+  assert.deepEqual(staffEchoes, [{ wamid: 'wamid.E', waId: '919000000001', timestamp: new Date(1767000000_000), phoneNumberId: 'LINE-A' }]);
 });
 
 /* ------------------------------------------------------------------ */

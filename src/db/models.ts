@@ -516,6 +516,11 @@ export interface CandidateDoc {
    * and the question would never be asked — which is exactly what it did.
    */
   languageChosen?: boolean;
+  /**
+   * Set when the language was taken from what they typed rather than tapped, so
+   * that writing in English again can take it back (`followLanguage`).
+   */
+  languageFollowed?: boolean;
   /** What the candidate typed when they chose "Other" (§3). */
   languageOther?: string;
 
@@ -1027,6 +1032,12 @@ export interface DocumentUpload {
    * reading "the current upload" finds the page with the details on it.
    */
   supplementTo?: ObjectId;
+  /**
+   * One of several documents that came in a single file. They were told what the
+   * file holds as it arrived, so a good read of this one is not announced again,
+   * and its pages are all there were: none is asked for as missing.
+   */
+  fromBundle?: boolean;
   ocr?: UploadOcr;
   createdAt: Date;
   updatedAt: Date;
@@ -1091,6 +1102,14 @@ export interface LocatedUpload extends DocumentUpload {
 }
 
 /** Inbound webhook dedupe. Meta retries deliveries; without this, candidates get asked twice. */
+/** When staff last answered a chat from the phone (`conversation/staff-pause.ts`). */
+export interface StaffReplyDoc {
+  /** `<line's phone number id>:<their number>` */
+  _id: string;
+  replies: Date[];
+  lastAt: Date;
+}
+
 export interface ProcessedEventDoc {
   _id?: ObjectId;
   wamid: string;
@@ -1213,6 +1232,8 @@ export const storedDocuments = (): Collection<CandidateDocumentsDoc> =>
 /** The same, for the files a business contact sends. */
 export const b2bDocuments = (): Collection<CandidateDocumentsDoc> =>
   getDb().collection<CandidateDocumentsDoc>(COLLECTIONS.b2bDocuments);
+export const staffReplies = (): Collection<StaffReplyDoc> =>
+  getDb().collection<StaffReplyDoc>('staff_replies');
 export const processedEvents = (): Collection<ProcessedEventDoc> =>
   getDb().collection<ProcessedEventDoc>('processed_events');
 export const staffNotices = (): Collection<StaffNoticeDoc> =>
@@ -1429,6 +1450,10 @@ export async function ensureIndexes(): Promise<void> {
     { key: { wamid: 1 }, unique: true, name: 'wamid_unique' },
     // Meta stops retrying long before 7 days; the dedupe table doesn't need to grow forever.
     { key: { processedAt: 1 }, expireAfterSeconds: 60 * 60 * 24 * 7, name: 'processedAt_ttl' },
+  ]);
+
+  await createIndexes(staffReplies(), [
+    { key: { lastAt: 1 }, expireAfterSeconds: 60 * 60 * 24 * 2, name: 'lastAt_ttl' },
   ]);
 
   // The unique index *is* the dedupe. A read-then-send would let two relays
