@@ -20,6 +20,8 @@ export interface JobPayloads {
      * before this field existed, which means the main number.
      */
     phoneNumberId?: string;
+    /** That line as people dial it, digits only. What the CRM shows staff. */
+    displayPhoneNumber?: string;
     /** An `unsupported` message that has already waited for the photo it may announce. */
     waited?: boolean;
   };

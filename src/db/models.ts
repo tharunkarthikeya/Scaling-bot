@@ -472,6 +472,8 @@ export interface CandidateDoc {
    * main one.
    */
   phoneNumberId?: string;
+  /** The same line as people dial it, digits only, once a message has said it. */
+  linePhone?: string;
 
   /*
    * There is no `flowVariant` here, and that is deliberate.

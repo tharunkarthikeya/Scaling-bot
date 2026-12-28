@@ -148,6 +148,22 @@ await candidates().updateOne(
   },
 );
 
+// The CRM shows which number they wrote to, so the number follows the line, and
+// an old line's number is never left on a new one.
+const lineOf = async () => {
+  const saved = await candidates().findOne({ waId: switchingWaId });
+  return [saved?.phoneNumberId, saved?.linePhone];
+};
+const arrive = (phoneNumberId: string, displayPhoneNumber?: string) =>
+  getOrCreateCandidate({ waId: switchingWaId, phone: switchingWaId, phoneNumberId, displayPhoneNumber });
+await arrive('MAIN-LINE', '910000000001');
+assert.deepEqual(await lineOf(), ['MAIN-LINE', '910000000001']);
+await arrive('MAIN-LINE');
+assert.deepEqual(await lineOf(), ['MAIN-LINE', '910000000001']);
+await arrive('OTHER-LINE');
+assert.deepEqual(await lineOf(), ['OTHER-LINE', undefined]);
+await arrive('MAIN-LINE');
+
 const switchWamid = 'wamid.line-switch';
 await appendTurn({
   waId: switchingWaId,

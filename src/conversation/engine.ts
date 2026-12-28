@@ -236,6 +236,7 @@ function blankCandidate(params: {
   phone: string;
   profileName?: string;
   phoneNumberId?: string;
+  displayPhoneNumber?: string;
 }): CandidateDoc {
   const now = new Date();
   return {
@@ -247,6 +248,7 @@ function blankCandidate(params: {
     // conversation gets is decided later, from the destination it chooses
     // (`routeFor` in `flow.ts`).
     phoneNumberId: params.phoneNumberId,
+    ...(params.displayPhoneNumber ? { linePhone: params.displayPhoneNumber } : {}),
     stage: 'NEW',
     status: 'new_enquiry',
     profile: {},
@@ -264,6 +266,8 @@ export async function getOrCreateCandidate(params: {
   profileName?: string;
   /** The number it arrived on. It becomes the active outbound line. */
   phoneNumberId?: string;
+  /** That number as people dial it, for the CRM. */
+  displayPhoneNumber?: string;
 }): Promise<{ candidate: CandidateDoc; created: boolean; lineChanged: boolean }> {
   // Both stores. A business contact's record has moved out of `candidates`, and
   // looking only there would create a second one for a number already on file.
@@ -291,13 +295,22 @@ export async function getOrCreateCandidate(params: {
       arrivedOn: params.phoneNumberId,
     });
     const activeLine = activeLineFor(existing.phoneNumberId, params.phoneNumberId);
-    if (activeLine !== existing.phoneNumberId) {
+    // Kept in step with the line: a new line whose number is not known yet must
+    // not go on carrying the old one's.
+    const linePhone = params.phoneNumberId
+      ? (params.displayPhoneNumber ?? (lineChanged ? undefined : existing.linePhone))
+      : existing.linePhone;
+    if (activeLine !== existing.phoneNumberId || linePhone !== existing.linePhone) {
       const updatedAt = new Date();
       await recordsFor(existing.enquiry).updateOne(
         { _id: existing._id },
-        { $set: { phoneNumberId: activeLine, updatedAt } },
+        {
+          $set: { phoneNumberId: activeLine, updatedAt, ...(linePhone ? { linePhone } : {}) },
+          ...(linePhone ? {} : { $unset: { linePhone: '' } }),
+        },
       );
       existing.phoneNumberId = activeLine;
+      existing.linePhone = linePhone;
       existing.updatedAt = updatedAt;
     }
 
@@ -3316,6 +3329,7 @@ interface InboundPayload {
   profileName?: string;
   /** Which of the agency's numbers it arrived on (`conversation/lines.ts`). */
   phoneNumberId?: string;
+  displayPhoneNumber?: string;
   /** Already held back once (`heldForAFile`). */
   waited?: boolean;
 }
@@ -3386,6 +3400,7 @@ export async function handleInboundMessage(payload: InboundPayload): Promise<voi
     phone: msg.waId,
     profileName: payload.profileName,
     phoneNumberId: payload.phoneNumberId,
+    displayPhoneNumber: payload.displayPhoneNumber,
   });
 
   // Read before it is overwritten: the gap since their last message is what

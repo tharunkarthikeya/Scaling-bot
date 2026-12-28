@@ -520,6 +520,7 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
         // Which number they wrote to. The worker needs it to decide the flow
         // for a first-time contact, and to reply from the right number.
         phoneNumberId: msg.phoneNumberId,
+        displayPhoneNumber: msg.displayPhoneNumber,
       });
 
       // Posted back to the number it arrived on, or the tick never appears.

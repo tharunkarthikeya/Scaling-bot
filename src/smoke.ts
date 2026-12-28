@@ -6841,6 +6841,15 @@ await check('the idempotency key does not vary by line', () => {
   assert.equal(keys.size, 1, `the line leaked into the key: ${[...keys].join(', ')}`);
 });
 
+await check('the CRM is told the line they wrote to, not the one in the key', () => {
+  const sent = toCrmPayload({ ...readyForCrm(), phoneNumberId: '202', linePhone: '910000000002' });
+  assert.equal(sent.source_bot_id, '202');
+  assert.equal(sent.source_bot_number, '910000000002');
+  assert.ok(!sent.idempotency_key.includes('/202/'));
+  const unknown = toCrmPayload({ ...readyForCrm(), phoneNumberId: undefined });
+  assert.ok(!('source_bot_id' in unknown) && !('source_bot_number' in unknown));
+});
+
 await check('the key is the candidate number, so two people are two records', () => {
   // The converse, and the half a phone-derived rule could get wrong.
   const one = idempotencyKeyFor(candidate({ waId: '919000000000' }));

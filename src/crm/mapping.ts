@@ -180,6 +180,13 @@ export interface CrmCandidatePayload {
   source: 'whatsapp';
   profile: CrmProfile;
   idempotency_key: string;
+  /**
+   * The line the candidate last wrote to: Meta's id for it, and the number
+   * itself once known. Said separately because the key above names the main
+   * line for everybody, whichever one they wrote to.
+   */
+  source_bot_id?: string;
+  source_bot_number?: string;
   /** What we believe. The CRM decides for itself and may disagree. */
   cv_required_claim?: boolean;
   resume?: CrmResumePayload;
@@ -398,6 +405,8 @@ export function toCrmPayload(
     source: 'whatsapp',
     profile,
     idempotency_key: idempotencyKeyFor(candidate),
+    ...(candidate.phoneNumberId ? { source_bot_id: candidate.phoneNumberId } : {}),
+    ...(candidate.linePhone ? { source_bot_number: candidate.linePhone } : {}),
     ...(typeof p.cvRequired === 'boolean' ? { cv_required_claim: p.cvRequired } : {}),
     registration: registrationStateOf(candidate),
     ...(snapshot?.cv ? { cv: snapshot.cv } : {}),
