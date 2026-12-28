@@ -72,12 +72,25 @@ export interface InboundStatus {
   errorCode?: number;
 }
 
+/** Something staff sent from the WhatsApp Business app on the line's phone. */
+export interface StaffEcho {
+  wamid: string;
+  /** Who it was sent to. */
+  waId: string;
+  timestamp: Date;
+  phoneNumberId?: string;
+}
+
 export interface ParsedWebhook {
   messages: InboundMessage[];
+  staffEchoes: StaffEcho[];
   statuses: InboundStatus[];
 }
 
 type AnyRecord = Record<string, any>;
+
+/** Copies from the phone that say nothing to the candidate. */
+const NOT_A_REPLY = new Set(['reaction', 'revoke', 'edit', 'unsupported', 'system']);
 
 const MEDIA_TYPES = new Set(['image', 'document', 'audio', 'video', 'sticker']);
 
@@ -89,13 +102,28 @@ function errorCode(raw: unknown): number | undefined {
 }
 
 export function parseWebhook(body: unknown): ParsedWebhook {
-  const out: ParsedWebhook = { messages: [], statuses: [] };
+  const out: ParsedWebhook = { messages: [], staffEchoes: [], statuses: [] };
   const payload = body as AnyRecord;
 
   if (payload?.object !== 'whatsapp_business_account') return out;
 
   for (const entry of payload.entry ?? []) {
     for (const change of entry.changes ?? []) {
+      if (change.field === 'smb_message_echoes') {
+        const phoneNumberId = change.value?.metadata?.phone_number_id;
+        for (const echo of change.value?.message_echoes ?? []) {
+          const waId = String(echo?.to ?? '').replace(/\D/g, '');
+          const at = Number(echo?.timestamp);
+          if (!waId || !at || echo.group_id || NOT_A_REPLY.has(echo.type)) continue;
+          out.staffEchoes.push({
+            wamid: String(echo.id),
+            waId,
+            timestamp: new Date(at * 1000),
+            ...(phoneNumberId ? { phoneNumberId: String(phoneNumberId) } : {}),
+          });
+        }
+        continue;
+      }
       if (change.field !== 'messages') continue;
       const value = change.value as AnyRecord;
 

@@ -98,24 +98,13 @@ function mentions(haystack: string, keyword: string): boolean {
  * sends their passport while we are asking for a CV should not have it filed as
  * a CV. Otherwise it goes to whatever we last asked for.
  */
-export function attributeInboundDocument(
-  candidate: CandidateDoc,
-  hints: { caption?: string; filename?: string; mimeType?: string; expecting?: string },
-): string {
-  const haystack = `${hints.caption ?? ''} ${hints.filename ?? ''}`.toLowerCase();
+export function attributeInboundDocument(candidate: CandidateDoc, hints: FileHints): string {
   const reachable = documentsInBranch(candidate);
+  const wanted = documentNamedOrAsked(candidate, hints);
+  if (wanted) return wanted;
 
-  if (haystack.trim()) {
-    for (const req of reachable) {
-      if (req.keywords.some((kw) => mentions(haystack, kw))) return req.id;
-    }
-  }
-
-  if (hints.expecting && requirementFor(hints.expecting)) return hints.expecting;
-  if (candidate.currentStep) {
-    const expected = documentForStep(candidate.currentStep);
-    if (expected) return expected;
-  }
+  // Nobody photographs a passport into a Word file.
+  if (candidate.enquiry !== 'b2b' && /msword|wordprocessingml/.test(hints.mimeType ?? '')) return 'cv';
 
   // Nothing named it and the open question is not a document step. The first
   // slot still WAITING is the honest guess, and it is a very different guess
@@ -140,6 +129,54 @@ export function attributeInboundDocument(
     ? reachable.find((req) => req.id === 'certificate')
     : undefined;
   return (certificates ?? reachable[0]!).id;
+}
+
+interface FileHints {
+  caption?: string;
+  filename?: string;
+  mimeType?: string;
+  /** The document the open question asks for. */
+  expecting?: string;
+}
+
+/**
+ * The document a caption or filename names, or the open question asks for.
+ *
+ * Undefined when neither says anything, which is when a guess would be only a
+ * guess.
+ */
+export function documentNamedOrAsked(
+  candidate: CandidateDoc,
+  hints: FileHints,
+): string | undefined {
+  const haystack = `${hints.caption ?? ''} ${hints.filename ?? ''}`.toLowerCase();
+  const reachable = documentsInBranch(candidate);
+
+  if (haystack.trim()) {
+    for (const req of reachable) {
+      if (req.keywords.some((kw) => mentions(haystack, kw))) return req.id;
+    }
+  }
+
+  if (hints.expecting && requirementFor(hints.expecting)) return hints.expecting;
+  if (candidate.currentStep) {
+    const expected = documentForStep(candidate.currentStep);
+    if (expected) return expected;
+  }
+
+  return undefined;
+}
+
+/**
+ * The Aadhaar slot a card belongs in, once the file is known to be one: the side
+ * that was asked for, or the back when the front is in and did not say it all.
+ */
+export function aadhaarSlotFor(candidate: CandidateDoc, asked: string | undefined): string {
+  if (asked === 'aadhaar' || asked === 'aadhaar_back') return asked;
+  const slots = withMissingSlots(candidate.documents);
+  return isAskedFor('aadhaar_back', candidate, slots) && !isResolved(slots.aadhaar_back)
+    ? 'aadhaar_back'
+    : 'aadhaar';
 }
 
 /**

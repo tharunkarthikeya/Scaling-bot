@@ -1014,6 +1014,8 @@ export async function runOcr(params: {
   filename: string;
   /** Which slot this was uploaded against, so the read can be checked against it. */
   docType?: string;
+  /** False for pages taken out of a file that held other documents too. */
+  countPages?: boolean;
 }): Promise<OcrOutcome> {
   const route = ROUTES[params.extractor];
 
@@ -1023,7 +1025,7 @@ export async function runOcr(params: {
   // Only the passport normaliser reads the page count (`passportCompleteness`),
   // so only a passport pays for the scan.
   const inspection = inspectUpload(params.buffer, params.mimeType, {
-    countPages: params.extractor === 'passport',
+    countPages: params.extractor === 'passport' && params.countPages !== false,
   });
 
   if (!inspection.readable) {
@@ -1511,6 +1513,7 @@ export async function processOcrJob(payload: {
       mimeType: doc.mimeType,
       filename: doc.originalFilename ?? doc.storageKey.split('/').pop() ?? 'upload',
       docType,
+      countPages: !doc.fromBundle,
     });
 
     await applySuccessfulExtraction({
@@ -2292,7 +2295,7 @@ async function submitExtraction(params: {
 
   const buffer = await readFile(doc.storageKey);
   const inspection = inspectUpload(buffer, doc.mimeType, {
-    countPages: extractor === 'passport',
+    countPages: extractor === 'passport' && !doc.fromBundle,
   });
 
   // A file that will not open cannot be extracted, and discovering that here

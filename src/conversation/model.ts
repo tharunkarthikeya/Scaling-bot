@@ -271,29 +271,37 @@ export async function callTool(
     user: string | OpenAI.Chat.Completions.ChatCompletionContentPart[];
     tool: ModelTool;
     maxTokens: number;
+    /**
+     * How long to wait, with one retry, instead of the client's own patience. For
+     * a call the conversation can carry on without.
+     */
+    giveUpAfterMs?: number;
   },
 ): Promise<Record<string, unknown> | undefined> {
   const response = await callModel(label, () =>
-    modelClient().chat.completions.create({
-      model: config.OPENAI_MODEL,
-      max_completion_tokens: params.maxTokens,
-      reasoning_effort: 'none',
-      messages: [
-        ...params.system.map((content) => ({ role: 'system' as const, content })),
-        { role: 'user' as const, content: params.user },
-      ],
-      tools: [
-        {
-          type: 'function',
-          function: {
-            name: params.tool.name,
-            description: params.tool.description,
-            parameters: params.tool.parameters,
+    modelClient().chat.completions.create(
+      {
+        model: config.OPENAI_MODEL,
+        max_completion_tokens: params.maxTokens,
+        reasoning_effort: 'none',
+        messages: [
+          ...params.system.map((content) => ({ role: 'system' as const, content })),
+          { role: 'user' as const, content: params.user },
+        ],
+        tools: [
+          {
+            type: 'function',
+            function: {
+              name: params.tool.name,
+              description: params.tool.description,
+              parameters: params.tool.parameters,
+            },
           },
-        },
-      ],
-      tool_choice: { type: 'function', function: { name: params.tool.name } },
-    }),
+        ],
+        tool_choice: { type: 'function', function: { name: params.tool.name } },
+      },
+      params.giveUpAfterMs ? { timeout: params.giveUpAfterMs, maxRetries: 1 } : undefined,
+    ),
   );
 
   const call = response.choices[0]?.message.tool_calls?.find(

@@ -51,6 +51,7 @@ const { connectDb, closeDb } = await import('./db/client.js');
 const { ensureIndexes } = await import('./db/models.js');
 const { queue } = await import('./queue/index.js');
 const { buildServer } = await import('./server.js');
+const { staffAreAnswering } = await import('./conversation/staff-pause.js');
 const {
   BOT_ECHOES_FIELD,
   GIVE_UP_AFTER_MS,
@@ -171,7 +172,7 @@ function messageChange(line: string, wamid: string, from = CANDIDATE, message: R
   };
 }
 
-/** What Rafi typed on his phone: Meta reports it, the bot itself never reads it. */
+/** What Rafi typed on his phone. The bot reads only that he did, and stays out of the chat. */
 function echoChange(line: string, wamid: string) {
   return {
     field: 'smb_message_echoes',
@@ -309,6 +310,8 @@ await check('the agent line stays the bot’s: an agent’s CV is still filed, a
   assert.equal(await deliver([{ id: AGENT_WABA, changes: [messageChange(AGENT_LINE, 'wamid.AGENT-CV', AGENT, cv)] }]), 200);
   assert.equal(await deliver([{ id: AGENT_WABA, changes: [messageChange(AGENT_LINE, 'wamid.CANDIDATE')] }]), 200);
   assert.equal(await deliver([{ id: AGENT_WABA, changes: [echoChange(AGENT_LINE, 'wamid.RAFI-REPLY')] }]), 200);
+  assert.ok(await staffAreAnswering(AGENT, AGENT_LINE), 'a reply typed on the phone did not pause the bot');
+  assert.ok(!(await staffAreAnswering(AGENT, MAIN_LINE)));
   await settle();
 
   assert.deepEqual(agentJobs.map((job) => job.wamid), ['wamid.AGENT-CV'], 'the agent résumé worker lost the agent line');

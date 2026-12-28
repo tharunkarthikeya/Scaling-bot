@@ -27,6 +27,8 @@ export type Reason =
   | 'voice'
   /** The model could not be reached. */
   | 'busy'
+  /** A file that is not the document the open question asks for. */
+  | 'wrong_file'
   /** A file that arrived before the questions that come before files. */
   | 'saved'
   /** A button from an earlier message that no longer changes anything. */

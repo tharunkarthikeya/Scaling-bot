@@ -37,6 +37,7 @@ import {
   findConversation,
   findConversationById,
   findTurn,
+  findUpload,
   nextCandidateId,
   recordAudit,
   recordsFor,
@@ -64,7 +65,7 @@ import {
   WhatsAppApiError,
   type Outbound,
 } from '../whatsapp/client.js';
-import { saveFile } from '../storage/index.js';
+import { readFile, saveFile } from '../storage/index.js';
 import { coalesceKey, queue, withCandidateLock } from '../queue/index.js';
 import * as copy from './copy.js';
 import {
@@ -88,9 +89,13 @@ import {
 } from './flow.js';
 import {
   aadhaarFullyRead,
+  aadhaarSlotFor,
   attributeInboundDocument,
+  documentNamedOrAsked,
   initialSlots,
+  isResolved,
   looksLikeAdvert,
+  looksLikeAdvertText,
   withMissingSlots,
 } from './checklist.js';
 import {
@@ -130,6 +135,8 @@ import {
   type Reason,
 } from './quiet.js';
 import { answerFromFaq } from './faq.js';
+import { endStaffPause, staffAreAnswering } from './staff-pause.js';
+import { identifyFile, pagesOf, type FileKind, type FilePart } from './filetype.js';
 import { explainWrongDocument, respondInContext, type RespondOutcome } from './respond.js';
 import {
   acceptedChoices,
@@ -140,7 +147,7 @@ import {
   renderStep,
 } from './render.js';
 import { ageFrom, buildProfileWrite, passportExpiryFlag } from './profile.js';
-import { detectLanguage, type Choice, type Language, type Localised } from './language.js';
+import { detectLanguage, languageWritten, type Choice, type Language, type Localised } from './language.js';
 import { DOCUMENTS, requirementFor, TUNABLES } from './rules.js';
 import { disambiguationFor, packById, type TradeQuestion } from './trades.js';
 import { questionsForOccupation } from './tradeQuestions.js';
@@ -338,6 +345,7 @@ export async function getOrCreateCandidate(params: {
 export async function initializeConversationOnce(
   candidate: CandidateDoc,
   text: string,
+  sent: Ingested = {},
 ): Promise<boolean> {
   const triggeredAt = new Date();
   const claimed = await recordsFor(candidate.enquiry).updateOne(
@@ -359,8 +367,66 @@ export async function initializeConversationOnce(
   // confirm on the next turn, so a wrong guess costs nothing.
   if (detected && !candidate.language) await setState(candidate, { language: detected });
 
-  await askNextQuestion(candidate);
+  // Somebody who opens with their CV is applying, and is not asked whether they
+  // are. Only when the file was looked at: a guess is not a reason to skip it.
+  const theirs = [sent.docType, ...(sent.also ?? [])].filter(
+    (docType): docType is string => !!docType && WANTED_DOCUMENTS.has(docType),
+  );
+  const entry = stepById('entry');
+  if (sent.seen && theirs.length && entry) {
+    const applying: Answer = { ids: ['apply'], raw: 'sent their documents' };
+    await handleSpecialStep(candidate, entry, applying);
+    await recordAnswer(candidate, entry, applying);
+    const items = await documentNames(candidate, theirs);
+    await askNextQuestion(
+      candidate,
+      (await renderMessage(copy.WELCOME_WITH_FILES, candidate, { items })).body,
+    );
+    return true;
+  }
+
+  await askNextQuestion(
+    candidate,
+    sent.seen && sent.docType === 'job_poster' ? copy.JOB_POSTER_HELLO : undefined,
+  );
   return true;
+}
+
+/**
+ * Answers people in the language they write in.
+ *
+ * The language question is asked once, and people answer it with whatever comes
+ * first, or say "hi" before it and are taken for English. What they go on to
+ * write says it better. Anything that could be any language changes nothing
+ * (`languageWritten`), and neither does a tap, whose words are ours, or a
+ * forwarded advert, whose words are somebody else's.
+ */
+async function followLanguage(candidate: CandidateDoc, msg: MessageDoc, text: string): Promise<void> {
+  if (msg.replyId || looksLikeAdvertText(text)) return;
+  // They named a language we have no copy for. Its script may be one we know.
+  if (candidate.language === 'other') return;
+
+  const written = languageWritten(text);
+  if (!written || written === candidate.language) return;
+  // English is what people fall back on. It only undoes what this did.
+  if (written === 'en' && candidate.language && !candidate.languageFollowed) return;
+
+  logger.info(
+    { waId: candidate.waId, from: candidate.language, to: written },
+    'replying in the language they write in',
+  );
+  await setState(candidate, { language: written, languageFollowed: written !== 'en' });
+}
+
+/** Documents by name, in the candidate's language: "CV, passport, Aadhaar card". */
+async function documentNames(candidate: CandidateDoc, docTypes: string[]): Promise<string> {
+  const names = await Promise.all(
+    docTypes.map(async (docType) => {
+      const known = requirementFor(docType === 'aadhaar_back' ? 'aadhaar' : docType);
+      return (await renderMessage(known?.label ?? copy.DOCUMENT_THIS_ONE, candidate)).body;
+    }),
+  );
+  return [...new Set(names)].join(', ');
 }
 
 /**
@@ -515,6 +581,12 @@ async function reply(candidate: CandidateDoc, outbound: Outbound, step?: string)
       { waId: candidate.waId, step, reason: blocked },
       'candidate message not sent: number is outside the candidate workflow',
     );
+    return;
+  }
+  // Checked on the send as well as on the turn: a document read later, or a turn
+  // that began before staff answered, ends up here.
+  if (await staffAreAnswering(candidate.waId, candidate.phoneNumberId)) {
+    logger.info({ waId: candidate.waId, step }, 'message not sent: staff are answering this chat');
     return;
   }
 
@@ -1308,6 +1380,7 @@ export async function returnConversationToBot(waId: string): Promise<boolean> {
     humanHandoff: { ...candidate.humanHandoff!, returnedAt: new Date() },
     unclearCount: 0,
   });
+  await endStaffPause(candidate.waId, candidate.phoneNumberId);
 
   await recordAudit({ waId, candidateId: candidate.candidateId, event: 'handoff_returned' });
   // Something already finished leaves nothing to ask, and so nothing to send.
@@ -2000,6 +2073,137 @@ interface Ingested {
    * again for every page is the bot talking over itself.
    */
   joinedBurst?: boolean;
+  /** The document that was wanted, when the file is something else entirely. */
+  insteadOf?: string;
+  /** Too blurred to say what it is, and nothing says what it was meant to be. */
+  unclear?: boolean;
+  /** What else was in the same file, and has been filed on its own. */
+  also?: string[];
+  /** The file was looked at, so `docType` is what it is and not a guess. */
+  seen?: boolean;
+}
+
+/** One document of a file, and where it goes. */
+interface Filing {
+  docType: string;
+  pages: number[];
+}
+
+interface Decision extends Pick<Ingested, 'insteadOf' | 'unclear' | 'seen'> {
+  docType: string;
+  /** Pages of it, when the file holds something else as well. */
+  pages?: number[];
+  also?: Filing[];
+}
+
+/** The documents the flow asks for, and so can be sent something else instead of. */
+const WANTED_DOCUMENTS: ReadonlySet<string> = new Set(['cv', 'passport', 'aadhaar', 'aadhaar_back']);
+
+/**
+ * Decides what an inbound file is, by looking at it.
+ *
+ * What it shows comes before what it is called and before what was asked for:
+ * people answer the passport question with their CV, forward a job poster, or
+ * send the same file twice. The caption, the filename and the open question
+ * decide only when the file could not be looked at (`filetype.ts`).
+ */
+async function decideDocType(
+  candidate: CandidateDoc,
+  msg: MessageDoc,
+  file: { storageKey: string; mimeType: string },
+): Promise<Decision> {
+  // A forwarded job advert asks for that job. Filed as a document it became
+  // somebody's passport, and they were told it was not clear enough to read. It
+  // is kept with the job posters instead, and never read (`answerJobPoster`).
+  if (msg.type === 'image' && looksLikeAdvert(msg.text) && candidate.enquiry !== 'b2b') {
+    return { docType: 'job_poster', seen: true };
+  }
+
+  const step = candidate.currentStep ? stepById(candidate.currentStep) : undefined;
+  const hints = {
+    caption: msg.text,
+    filename: msg.filename,
+    mimeType: file.mimeType,
+    expecting: candidate.currentStep === MENU.certificate ? 'certificate' : step?.document,
+  };
+  const guess = attributeInboundDocument(candidate, hints);
+
+  // A business contact's files are for a person to look at, and go to nobody else.
+  if (!TUNABLES.identifyFiles || candidate.enquiry === 'b2b') return { docType: guess };
+
+  const bytes = await readFile(file.storageKey).catch((err: unknown) => {
+    logger.warn({ err, waId: candidate.waId }, 'a stored file could not be opened to say what it is');
+    return undefined;
+  });
+  const parts =
+    bytes &&
+    (await identifyFile({
+      bytes,
+      mimeType: file.mimeType,
+      filename: msg.filename,
+      caption: msg.text,
+    }));
+  const wanted = documentNamedOrAsked(candidate, hints);
+  logger.info({ waId: candidate.waId, parts, wanted, guess }, 'looked at a file to say what it is');
+
+  if (parts && parts.length > 1) return decideBundle(candidate, parts, wanted);
+  const kind = parts?.[0]?.kind;
+
+  switch (kind) {
+    case undefined:
+      return { docType: guess };
+    case 'unsure':
+      // Its own reader may still make something of it. With nothing to say which
+      // reader that is, it is kept and asked for again.
+      return wanted ? { docType: wanted } : { docType: 'certificate', unclear: true };
+    case 'aadhaar':
+      return { docType: aadhaarSlotFor(candidate, wanted), seen: true };
+    case 'other':
+      return {
+        docType: 'certificate',
+        ...(wanted && WANTED_DOCUMENTS.has(wanted) ? { insteadOf: wanted } : {}),
+      };
+    default:
+      return { docType: kind, seen: true };
+  }
+}
+
+/**
+ * One file with several documents in it: a CV with the passport and the Aadhaar
+ * scanned in behind it, or two cards in one photo.
+ *
+ * Each is filed where it belongs and read by its own reader. A CV keeps the whole
+ * file, certificates and all, as it was sent. The others get their own pages, so
+ * that a passport on file is a passport and not somebody's CV as well.
+ */
+function decideBundle(
+  candidate: CandidateDoc,
+  parts: FilePart[],
+  wanted: string | undefined,
+): Decision {
+  const slots = withMissingSlots(candidate.documents);
+  const slotFor = (kind: FileKind): string =>
+    kind === 'aadhaar' ? aadhaarSlotFor(candidate, wanted) : kind;
+  const [main, ...rest] = parts;
+  const withCv = main!.kind === 'cv';
+
+  const also = rest
+    .filter(({ kind }) => kind !== 'job_poster')
+    .map(({ kind, pages }) => ({ docType: slotFor(kind), pages }))
+    .filter(({ docType }) => {
+      if (!withCv) return true;
+      // A passport or an Aadhaar sent by itself is not replaced by a copy found
+      // behind a CV, and the CV has the certificates in it already.
+      const slot = slots[docType];
+      return WANTED_DOCUMENTS.has(docType) && !(slot?.documentId && isResolved(slot));
+    });
+
+  return {
+    docType: slotFor(main!.kind),
+    ...(withCv ? {} : { pages: main!.pages }),
+    also,
+    seen: true,
+  };
 }
 
 /**
@@ -2011,19 +2215,6 @@ interface Ingested {
  */
 async function ingestDocument(candidate: CandidateDoc, msg: MessageDoc): Promise<Ingested> {
   if (!msg.mediaId) return {};
-
-  // A forwarded job advert asks for that job. Filed as a document it became
-  // somebody's passport, and they were told it was not clear enough to read. It
-  // is kept with the job posters instead, and never read (`answerJobPoster`).
-  const advert = msg.type === 'image' && looksLikeAdvert(msg.text) && candidate.enquiry !== 'b2b';
-
-  const step = candidate.currentStep ? stepById(candidate.currentStep) : undefined;
-  const docType = advert ? 'job_poster' : attributeInboundDocument(candidate, {
-    caption: msg.text,
-    filename: msg.filename,
-    mimeType: msg.mimeType,
-    expecting: candidate.currentStep === MENU.certificate ? 'certificate' : step?.document,
-  });
 
   // The bytes are already on disk: they were fetched and stored at the webhook,
   // before it was acknowledged, and the ledger row says where they went
@@ -2069,6 +2260,20 @@ async function ingestDocument(candidate: CandidateDoc, msg: MessageDoc): Promise
   };
   const media = { mimeType: row.mimeType ?? msg.mimeType ?? 'application/octet-stream' };
 
+  const {
+    docType,
+    pages,
+    also = [],
+    insteadOf,
+    unclear,
+    seen,
+  } = await decideDocType(candidate, msg, {
+    storageKey: stored.storageKey,
+    mimeType: media.mimeType,
+  });
+  const bundled = also.length > 0;
+  const own = bundled && pages ? await cutOut(candidate, stored, media.mimeType, docType, pages) : stored;
+
   const now = new Date();
   const requirement = requirementFor(docType);
   const willOcr = !!requirement && requirement.ocr !== 'none';
@@ -2085,12 +2290,13 @@ async function ingestDocument(candidate: CandidateDoc, msg: MessageDoc): Promise
       // The message it arrived on. Carried so the OCR job can build its
       // idempotency key and find the ingestion row without a scan.
       wamid,
-      storageKey: stored.storageKey,
+      storageKey: own.storageKey,
       mimeType: media.mimeType,
-      byteSize: stored.byteSize,
-      sha256: stored.sha256,
+      byteSize: own.byteSize,
+      sha256: own.sha256,
       originalFilename: msg.filename,
       caption: msg.text,
+      ...(bundled ? { fromBundle: true } : {}),
       ocr: { status: willOcr ? 'queued' : 'skipped' },
     },
   });
@@ -2116,6 +2322,42 @@ async function ingestDocument(candidate: CandidateDoc, msg: MessageDoc): Promise
     updatedAt: now,
   };
 
+  // The rest of the file. All of it is filed before any of it is read: the CV's
+  // reader looks for a passport behind the CV, and must find it here already.
+  const reading = willOcr ? [{ docType, uploadId }] : [];
+  for (const part of also) {
+    const cut = await cutOut(candidate, stored, media.mimeType, part.docType, part.pages);
+    const reads = (requirementFor(part.docType)?.ocr ?? 'none') !== 'none';
+    const partId = await addUpload({
+      waId: candidate.waId,
+      candidateId: candidate._id!,
+      docType: part.docType,
+      upload: {
+        mediaId: msg.mediaId,
+        wamid,
+        storageKey: cut.storageKey,
+        mimeType: media.mimeType,
+        byteSize: cut.byteSize,
+        sha256: cut.sha256,
+        caption: `${part.docType} found in a file with other documents`,
+        fromBundle: true,
+        ocr: { status: reads ? 'queued' : 'skipped' },
+      },
+    });
+    const before = slots[part.docType]!;
+    slots[part.docType] = {
+      ...before,
+      status: reads ? 'ocr_queued' : 'received',
+      documentId: partId,
+      note: undefined,
+      previousDocumentIds: before.documentId
+        ? [...(before.previousDocumentIds ?? []), before.documentId]
+        : before.previousDocumentIds,
+      updatedAt: now,
+    };
+    if (reads) reading.push({ docType: part.docType, uploadId: partId });
+  }
+
   await setState(candidate, { documents: slots });
 
   // The file is on disk and filed, so the CRM can be told about it now rather
@@ -2124,21 +2366,47 @@ async function ingestDocument(candidate: CandidateDoc, msg: MessageDoc): Promise
   // for as long as the queue is deep.
   await scheduleCrmSync(candidate);
 
-  if (willOcr) {
-    // The job carries where the upload lives, not just which one it is: an
-    // upload inside a section cannot be found by id alone.
+  // The job carries where the upload lives, not just which one it is: an upload
+  // inside a section cannot be found by id alone.
+  for (const job of reading) {
     await queue.enqueue('ocr', {
       waId: candidate.waId,
-      docType,
-      uploadId: uploadId.toHexString(),
+      docType: job.docType,
+      uploadId: job.uploadId.toHexString(),
     });
   }
 
   logger.info(
-    { waId: candidate.waId, docType, storageKey: stored.storageKey, joinedBurst },
+    { waId: candidate.waId, docType, also: also.map((part) => part.docType), storageKey: stored.storageKey, joinedBurst },
     'document ingested',
   );
-  return { docType, joinedBurst };
+  return {
+    docType,
+    joinedBurst: joinedBurst && !bundled,
+    insteadOf,
+    unclear,
+    seen,
+    ...(bundled ? { also: also.map((part) => part.docType) } : {}),
+  };
+}
+
+/**
+ * One document's pages out of a file that holds several, stored on their own.
+ *
+ * The file itself when it has no pages to cut or will not be cut. Its reader is
+ * then given all of it, which it can usually still make something of.
+ */
+async function cutOut(
+  candidate: CandidateDoc,
+  whole: { storageKey: string; sha256: string; byteSize: number },
+  mimeType: string,
+  docType: string,
+  pages: number[],
+): Promise<{ storageKey: string; sha256: string; byteSize: number }> {
+  if (!/^application\/pdf\b/i.test(mimeType)) return whole;
+  const part = await pagesOf(await readFile(whole.storageKey), pages);
+  if (!part) return whole;
+  return saveFile({ waId: candidate.waId, docType, buffer: part, mimeType: 'application/pdf' });
 }
 
 /**
@@ -2310,7 +2578,11 @@ async function handleSpecialStep(
     case 'language':
       // `languageChosen` is what marks §3 answered — the engine's own guess
       // never sets it, so the question is asked exactly once, by choice.
-      await setState(candidate, { language: chosen as Language, languageChosen: true });
+      await setState(candidate, {
+        language: chosen as Language,
+        languageChosen: true,
+        languageFollowed: false,
+      });
       return {};
 
     case 'language_other':
@@ -2338,6 +2610,10 @@ async function handleSpecialStep(
         event: 'consent_given',
         detail: 'confirmed in WhatsApp chat',
       });
+      // Documents sent ahead of this question have been waiting for the answer.
+      if (Object.values(candidate.documents ?? {}).some((slot) => slot?.documentId)) {
+        await scheduleCrmSync(candidate);
+      }
       return {};
 
     case 'cv':
@@ -3123,6 +3399,20 @@ export async function handleInboundMessage(payload: InboundPayload): Promise<voi
     }
   }
 
+  // Meta says only that something arrived, not what: a deleted message, a poll, a
+  // call. Staff see nothing in the chat, so an answer looks like the bot talking
+  // to itself. Somebody registered is not in the middle of sending us anything,
+  // unless they were just asked for a file or are changing an answer.
+  if (
+    msg.rawType === 'unsupported' &&
+    candidate.stage === 'REGISTRATION_COMPLETED' &&
+    candidate.currentStep !== MENU.certificate &&
+    (!candidate.currentStep || isPseudo(candidate.currentStep))
+  ) {
+    logger.info({ waId: candidate.waId }, 'unsupported message from somebody registered; no reply');
+    return;
+  }
+
   // A deleted candidate messaging again is starting over, not resuming (§23).
   if (candidate.stage === 'DELETED') {
     // Back to a blank conversation, which means back to the collection blank
@@ -3158,6 +3448,27 @@ export async function handleInboundMessage(payload: InboundPayload): Promise<voi
     await clearListPage(candidate);
   }
 
+  /* ---- staff are answering by hand ---- */
+
+  if (await staffAreAnswering(candidate.waId, candidate.phoneNumberId)) {
+    if (msg.replyId) {
+      // Our button, so it is us they are answering.
+      await endStaffPause(candidate.waId, candidate.phoneNumberId);
+    } else {
+      // Their words are for the person they are talking to. A file is kept
+      // whoever it was for, and nothing is said about it.
+      if (
+        candidate.stage !== 'NOT_ELIGIBLE' &&
+        msg.mediaId &&
+        ['image', 'document', 'video'].includes(msg.type)
+      ) {
+        await ingestDocument(candidate, msg);
+      }
+      logger.info({ waId: candidate.waId }, 'inbound left for staff: they are answering this chat');
+      return;
+    }
+  }
+
   /* ---- take delivery of whatever they sent ---- */
 
   let text = msg.text ?? '';
@@ -3176,10 +3487,17 @@ export async function handleInboundMessage(payload: InboundPayload): Promise<voi
     ingested = await ingestDocument(candidate, msg);
   }
 
+  await followLanguage(candidate, msg, text);
+  // Asked for their language, a sentence written in one of them is the answer.
+  const written = candidate.currentStep === 'language' && !msg.replyId && languageWritten(text);
+  if (written && written !== 'en' && text.trim().split(/\s+/).length > 1) {
+    text = stepById('language')?.choices?.find((c) => c.id === written)?.label.en ?? text;
+  }
+
   /* ---- the opening turn (§2) ---- */
 
   if (created || candidate.stage === 'NEW') {
-    await initializeConversationOnce(candidate, text);
+    await initializeConversationOnce(candidate, text, ingested);
     return;
   }
 
@@ -3220,7 +3538,7 @@ export async function handleInboundMessage(payload: InboundPayload): Promise<voi
     return;
   }
   if (ingested.docType) {
-    await acknowledgeDocument(candidate, turn, ingested.docType, ingested.joinedBurst);
+    await acknowledgeDocument(candidate, turn, { ...ingested, docType: ingested.docType });
     return;
   }
 
@@ -3384,7 +3702,7 @@ async function lateAnswer(
   } else if (stepId === 'language' && candidate.languageChosen) {
     const named = step?.choices?.some((c) => c.id === tapped) && tapped !== candidate.language;
     if (named && tapped !== 'other') {
-      await setState(candidate, { language: tapped as Language });
+      await setState(candidate, { language: tapped as Language, languageFollowed: false });
       await showOpen(candidate);
       return true;
     }
@@ -4423,8 +4741,7 @@ async function unusableUploadLead(
 async function acknowledgeDocument(
   candidate: CandidateDoc,
   turn: Turn,
-  docType: string,
-  joinedBurst = false,
+  { docType, joinedBurst, insteadOf, unclear, also }: Ingested & { docType: string },
 ): Promise<void> {
   // A further page of a document that is already being read.
   if (joinedBurst && GATED.has(docType)) {
@@ -4447,9 +4764,41 @@ async function acknowledgeDocument(
     return;
   }
 
+  // Not one of their documents at all, or nobody can tell. It is kept, and they
+  // are told so with the question that is still waiting.
+  if (insteadOf || unclear) {
+    const lead = insteadOf
+      ? (
+          await renderMessage(copy.DOCUMENT_WRONG_TYPE, candidate, {
+            document: (
+              await renderMessage(requirementFor(insteadOf)?.label ?? copy.DOCUMENT_THIS_ONE, candidate)
+            ).body,
+          })
+        ).body
+      : (await renderMessage(copy.DOCUMENT_UNREADABLE, candidate)).body;
+    const open = candidate.currentStep ?? '';
+    const step = stepById(open);
+    if (step) await repeatQuestion(candidate, step, turn, 'wrong_file', lead);
+    else {
+      await sayOnce(candidate, turn, open, 'wrong_file', () =>
+        reply(candidate, { kind: 'text', body: lead }),
+      );
+    }
+    return;
+  }
+
+  // Several documents in one file, named together. Each is still read, and only
+  // something wrong with one of them is mentioned after this.
+  if (also?.length) {
+    await tell(candidate, copy.FILES_FOUND, {
+      items: await documentNames(candidate, [docType, ...also]),
+    });
+    return;
+  }
+
   // §5 wants the CV confirmed at once. The questions it answers wait for it.
   if (docType === 'cv') {
-    await tell(candidate, candidate.completedAt ? copy.DOCUMENT_RECEIVED : copy.CV_RECEIVED);
+    await tell(candidate, candidate.completedAt ? copy.CV_UPDATED : copy.CV_RECEIVED);
     return;
   }
 
@@ -4944,6 +5293,16 @@ export async function resumeAfterDocument(
     return;
   }
 
+  // Staff are talking to them. What was read is kept, a page that could not be
+  // read is asked for once the bot has the chat again, and nothing is said now.
+  if (await staffAreAnswering(candidate.waId, candidate.phoneNumberId)) {
+    if (outcome.complete) await exportAfterExtraction(candidate);
+    else if (docType !== 'cv') {
+      await markSlot(candidate, docType, 'incomplete', outcome.problems.join('; '));
+    }
+    return;
+  }
+
   // They may have gone on talking while it was read. A question that has been
   // put to them since the file came in is not put to them twice.
   const asking: Asking = { ack: true, since: uploadId?.getTimestamp() };
@@ -5042,7 +5401,9 @@ export async function resumeAfterDocument(
   const validity = docType === 'passport' ? passportValidityNews(candidate) : undefined;
 
   const received = docType === 'passport' ? copy.PASSPORT_RECEIVED : copy.AADHAAR_RECEIVED;
-  const lines = [await leadText(candidate, received)];
+  // Named already when the file came in, if it held other documents too.
+  const upload = uploadId && (await findUpload(candidate.waId, docType, uploadId));
+  const lines = upload?.fromBundle ? [] : [await leadText(candidate, received)];
   if (validity) {
     lines.push(
       (
@@ -5060,7 +5421,7 @@ export async function resumeAfterDocument(
   // a record worth exporting — before that, completion will carry it.
   await exportAfterExtraction(candidate);
 
-  await askNextQuestion(candidate, lines.join('\n\n'), asking);
+  await askNextQuestion(candidate, lines.join('\n\n') || undefined, asking);
   if (validity) await recordPassportValidity(candidate, validity);
 }
 
@@ -5233,6 +5594,9 @@ export async function sendReminders(limit = 50, now = new Date()): Promise<numbe
   for (const candidate of stalled) {
     candidate.documents = withMissingSlots(candidate.documents);
     candidate.profile ??= {};
+
+    // Before the claim, so the one reminder is still theirs to have later.
+    if (await staffAreAnswering(candidate.waId, candidate.phoneNumberId)) continue;
 
     // Claimed before sending. If the send then fails the candidate is not
     // reminded — which is the right way round: §21 permits one reminder, not one

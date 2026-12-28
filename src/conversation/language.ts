@@ -233,6 +233,104 @@ export function detectLanguage(text: string | undefined): CoreLanguage | undefin
   return undefined;
 }
 
+/** How each script is told apart, for a message that mixes two. */
+const SCRIPTS: ReadonlyArray<readonly [CoreLanguage, RegExp]> = [
+  ['ta', /[஀-௿]/g],
+  ['hi', /[ऀ-ॿ]/g],
+  ['te', /[ఀ-౿]/g],
+  ['ml', /[ഀ-ൿ]/g],
+];
+
+const words = (list: string): ReadonlySet<string> => new Set(list.trim().split(/\s+/));
+
+/**
+ * Words that give away a language typed in English letters.
+ *
+ * `sure` is enough on its own. `hint` is a word two of these languages share, or
+ * one that is also a name, a town or English, and takes a second one beside it.
+ * `ending` is a verb ending, which these three put on the end of everything.
+ */
+const TYPED_IN_ENGLISH_LETTERS: Record<
+  Exclude<CoreLanguage, 'en'>,
+  { sure: ReadonlySet<string>; hint: ReadonlySet<string>; ending?: RegExp }
+> = {
+  hi: {
+    sure: words(`
+      mujhe mujhko muje mujhse chahiye chahie chaiye chahiya kya kyaa kaise kaisa kahan kaha kitna kitni
+      kitne mera meri mere hoon nahi nahin nhi kaam karna karta karte karni karunga karo raha rahe rahi
+      hoga hogi milega milegi aapka apka aapke aapko batao bataiye batana bhejo bhejna bheja bhejiye
+      sakta sakte sakti jaana liye naukri paisa tankha hamko humko dijiye kijiye chalega wala`),
+    hint: words('hai hain ho hu hun ke ka ki ko se kab koi abhi aap bhai par aur ye yeh wo woh sab bhi kar me mai hi ji bol dekh'),
+  },
+  ta: {
+    sure: words(`
+      naan enakku enaku ennaku enoda ennoda venum vendum irukku iruku irukka iruka irukken iruken irukum
+      irukkum epdi eppadi epadi eppo eppa enna ena illai ille panna pannanum pannren panren pandren pannunga
+      panniten velai vela sollunga sollu ungal unga unga anuppu anupuren anupren anuppuren anupunga anuppunga
+      anupiten anuppiten poganum poga evlo evlow evvalavu ethana ethanai kidaikuma kidaikum kedaikuma vanakkam
+      theriyum theriyathu theriyala mudiyuma mudiyum varanum varuma vandhu pathi pesanum ooru iruntha irundha
+      venuma sambalam irukkaa kekanum`),
+    hint: words('nan la oru anna seri aama inga thaan dhaan mattum thambi venam illa nandri iru athu ithu'),
+    ending: /^[a-z]{2,}(?:kkuma|kuma|kkanum|kanum|ppanum|aanum|ngala|nnuma|rukken|udhu|kkava|ppava|nnava)$/,
+  },
+  te: {
+    sure: words(`
+      naku naaku nenu kavali kaavali kavaali ledu ledhu emiti enti meeru miru cheppandi chepandi chepthara
+      cheppara chesthanu chestanu chestunna chesthunna chesanu cheyali udyogam eppudu epudu vellali pampandi
+      pampinchanu pampistha pampanu ikkada akkada jeetham jeetam unnaya undha unda untundi untundo untaya
+      vastundi vasthundi dabbulu ekkada kavala matladali unnayi unte chala naadi naa cheyyali enduku ela
+      osthundi istharu isthara avuthundi pettali`),
+    hint: words('undi undhi andi kuda kooda entha lo ki garu pani evaru kosam namaskaram anna'),
+    ending: /^[a-z]{2,}(?:andi|thunda|stunda|ntunda|ntundi|ntayi|sthara|stara|sthanu|stanu|dacha|unnara|vali|unnanu)$/,
+  },
+  ml: {
+    sure: words(`
+      enikku enik eniku enikk njan njaan aanu aano ano enthanu enthaanu engane evide evideya eppol eppozha
+      eppo joli ningal ningalude ningalde cheyyunnu cheyyanam pokan povan ayachu ayakkam ayakkamo ayakkanam
+      ayakkano ayakkatte parayu parayamo paranju kittumo kittum kittiyo ethra ente entey nanni chetta chettan
+      undo undu nokkunnu venamo vendi cheytha cheyyam cheythu ariyam ariyamo varanam pattumo pattum vannu
+      ullathu illallo aayi ano`),
+    hint: words('venam und illa alla anu entha oru sheri mathi sambalam ini athu ithu namaskaram'),
+    ending: /^[a-z]{2,}(?:aamo|kamo|yamo|ttilla|ittundo|kkane|yane|umbo|rumo|unnu|unno|aayo)$/,
+  },
+};
+
+const ENGLISH = words(`
+  the is are was what when where how which who i my have has had want need for to please can could you your do
+  does will would send sent am in of and any with from this that not it me we they if there about already`);
+
+/**
+ * The language a message is written in, when it leaves no doubt.
+ *
+ * A name, a town, a trade or "ok" is the same in every language and says
+ * nothing, so it is undefined: the conversation stays in the language it is in.
+ */
+export function languageWritten(text: string | undefined): CoreLanguage | undefined {
+  if (!text) return undefined;
+
+  const counts = SCRIPTS.map(
+    ([language, letters]) => [language, text.match(letters)?.length ?? 0] as const,
+  ).sort((a, b) => b[1] - a[1]);
+  if (counts[0]![1] >= 2) return counts[0]![0];
+
+  const said = [...new Set(text.toLowerCase().match(/[a-z]+/g) ?? [])];
+  const scores = (['hi', 'ta', 'te', 'ml'] as const)
+    .map((language) => {
+      const { sure, hint, ending } = TYPED_IN_ENGLISH_LETTERS[language];
+      const score = said.reduce(
+        (n, word) => n + (sure.has(word) || ending?.test(word) ? 2 : hint.has(word) ? 1 : 0),
+        0,
+      );
+      return [language, score] as const;
+    })
+    .sort((a, b) => b[1] - a[1]);
+
+  const english = said.filter((word) => ENGLISH.has(word)).length;
+  const [best, second] = scores;
+  if (best![1] >= 2 && best![1] > second![1] && best![1] > english) return best![0];
+  return best![1] < 2 && english >= 3 ? 'en' : undefined;
+}
+
 /**
  * Resolves the language to use for copy. A candidate on 'other' reads English
  * copy that the translation layer rewrites before sending; this returns the
