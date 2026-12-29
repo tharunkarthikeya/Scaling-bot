@@ -32,6 +32,7 @@ const mongo = await createTestMongo();
 
 process.env.MONGODB_URI = mongo.getUri();
 process.env.MONGODB_DB = 'adira_crm_identity';
+process.env.REDIS_URL = '';
 process.env.SHADOW_MODE = 'true';
 process.env.MOCK_WHATSAPP_MEDIA = 'true';
 process.env.STORAGE_PATH = path.join(os.tmpdir(), 'adira-crm-identity-storage');

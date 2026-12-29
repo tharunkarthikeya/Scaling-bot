@@ -14,11 +14,19 @@ export interface AtsIdentityKeys {
   aadhaar?: string;
   contacts: CandidateContact[];
   waId: string;
+  /** What ties this conversation to the record the CRM made from it. */
+  crm?: {
+    candidateId?: string;
+    idempotencyKey: string;
+    applicationId?: string;
+    /** The CRM accepted them. If its record is gone, somebody deleted it. */
+    handedOver: boolean;
+  };
 }
 
 export interface AtsIdentityResolution {
-  status: 'matched' | 'new' | 'conflict';
-  matchedBy?: 'passport' | 'aadhaar' | 'phone';
+  status: 'matched' | 'new' | 'conflict' | 'deleted';
+  matchedBy?: 'crm' | 'passport' | 'aadhaar' | 'phone';
   target?: CandidateRow;
   conflictType?: 'duplicate_passport' | 'duplicate_aadhaar' | 'aadhaar_passport_mismatch';
   conflicts?: CandidateRow[];
@@ -117,6 +125,20 @@ export async function resolveAtsCandidate(
   // the old row happens to be rewritten.
   const rows = await collection.find({}).toArray();
 
+  // The CRM's own record of this very conversation, before anything is compared.
+  // Without this, a phone number written on two records matched neither of them
+  // and this person was filed a third time.
+  if (incoming.crm) {
+    const { candidateId, idempotencyKey, applicationId, handedOver } = incoming.crm;
+    const target =
+      rows.find((row) => candidateId && row._id.toString() === candidateId) ??
+      rows.find((row) => row.idempotency_key === idempotencyKey) ??
+      rows.find((row) => strings(row.idempotency_aliases).includes(idempotencyKey)) ??
+      rows.find((row) => applicationId && at(row, 'registration.application_id') === applicationId);
+    if (target) return { status: 'matched', matchedBy: 'crm', target };
+    if (handedOver) return { status: 'deleted' };
+  }
+
   const passportMatches = matches(rows, incoming.passport, passportKeyOf);
   if (passportMatches.length > 1) {
     return {
@@ -195,7 +217,9 @@ function mergedContacts(existing: Document | undefined, incoming: CandidateConta
     : [];
   for (const value of [...legacy, ...old, ...incoming]) {
     if (!value || typeof value !== 'object') continue;
-    const row = value as Partial<CandidateContact>;
+    // The CRM writes its own contacts as `{ value, e164, key }`.
+    const row = value as Partial<CandidateContact> & { value?: string; e164?: string };
+    row.number ??= row.e164 ?? row.value;
     const normalized = normalizeContactNumber(row.normalized ?? row.number);
     if (!normalized) continue;
     const sources = Array.isArray(row.sources) ? row.sources : [];
@@ -259,6 +283,8 @@ export async function writeResolvedAtsCandidate(params: {
     await flagConflict(collection, conflicts, resolution, identity);
     return resolution;
   }
+  // Deleted in the CRM. Writing them again would bring them back.
+  if (resolution.status === 'deleted') return resolution;
 
   const target = resolution.target;
   const contacts = mergedContacts(target, identity.contacts);

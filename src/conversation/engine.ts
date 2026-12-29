@@ -443,6 +443,21 @@ async function documentNames(candidate: CandidateDoc, docTypes: string[]): Promi
 }
 
 /**
+ * Whether a finished registration may still be sent again.
+ *
+ * Yes once the CRM has it. Yes when the CRM refused it, provided there is
+ * something new to say: for a missing CV that means a CV filed since the
+ * refusal, because sending the same thing again only asks for the CV again.
+ */
+export function openToLaterSync(candidate: Pick<CandidateDoc, 'crmSync' | 'documents'>): boolean {
+  const sync = candidate.crmSync;
+  if (sync?.status === 'synced' || sync?.status === 'failed') return true;
+  if (sync?.status !== 'needs_cv') return false;
+  const cv = candidate.documents?.cv;
+  return !!cv?.documentId && (!sync.lastAttemptAt || cv.updatedAt > sync.lastAttemptAt);
+}
+
+/**
  * Tells the CRM what has just changed, once the answers stop arriving.
  *
  * Called wherever the record actually changes — an answer recorded, a document
@@ -488,9 +503,11 @@ export async function scheduleCrmSync(candidate: CandidateDoc): Promise<void> {
   // registered, or an answer they corrected. Those used to stop here and reach
   // the CRM never: `syncModeFor` now calls them an update, and this is the
   // guard that has to let them past to get there.
-  if (candidate.stage === 'REGISTRATION_COMPLETED' && candidate.crmSync?.status !== 'synced') {
-    return;
-  }
+  //
+  // And a handover the CRM turned down for want of a CV is not in flight either:
+  // the candidate has been asked for it, and this may be it arriving. Stopping
+  // here told them "CV received" and left the file, and them, out of the CRM.
+  if (candidate.stage === 'REGISTRATION_COMPLETED' && !openToLaterSync(candidate)) return;
 
   try {
     await queue.enqueue(
@@ -1494,7 +1511,11 @@ async function completeRegistration(candidate: CandidateDoc): Promise<void> {
   //
   // B2B enquiries are not candidates and have no place in a candidate CRM (§2).
   if (candidate.enquiry !== 'b2b') {
-    await setState(candidate, { crmSync: { status: 'pending', attempts: 0 } });
+    // The CRM usually has a record from the answers so far. Forgetting its id here
+    // made this person look unknown to it from the moment they finished.
+    await setState(candidate, {
+      crmSync: { ...candidate.crmSync, status: 'pending', attempts: 0 },
+    });
     await queue.enqueue('crm_sync', { waId: candidate.waId });
   }
 

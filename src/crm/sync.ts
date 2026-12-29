@@ -229,6 +229,7 @@ export async function syncCandidateToCrm(payload: {
       },
       'candidate synced to crm',
     );
+    await exportAfterHandover(waId);
     return;
   } catch (err) {
     const crmErr = err instanceof CrmError ? err : undefined;
@@ -243,6 +244,13 @@ export async function syncCandidateToCrm(payload: {
         lastAttemptAt: new Date(),
         lastError: crmErr.message,
       });
+      await exportAfterHandover(waId);
+      // They did send one and we could not open it. Asking again would be a
+      // message about our own fault, possibly weeks after they wrote to us.
+      if (candidate.documents?.cv?.documentId && !cv) {
+        logger.error({ waId }, 'crm requires a cv and the one we hold could not be read');
+        return;
+      }
       logger.warn(
         { waId, detail: crmErr.message },
         'crm policy requires a CV this candidate has not sent; reopening the CV step',
@@ -262,6 +270,8 @@ export async function syncCandidateToCrm(payload: {
       lastError: crmErr?.message ?? String(err),
     });
 
+    if (exhausted) await exportAfterHandover(waId);
+
     logger[exhausted ? 'error' : 'warn'](
       { waId, attempts, status: crmErr?.status, detail: crmErr?.message },
       exhausted ? 'crm sync exhausted; candidate retained for an operator' : 'crm sync failed; will retry',
@@ -270,6 +280,23 @@ export async function syncCandidateToCrm(payload: {
     // Rethrown so the queue applies its own backoff and schedules the retry.
     // The record is already written, so nothing is lost either way.
     if (!exhausted) throw err;
+  }
+}
+
+/**
+ * Files the bot's own copy, now that the CRM has given its answer.
+ *
+ * `exportToAts` leaves the candidate row alone while a handover is on its way,
+ * because a row written then is a second record of the same person. Somebody
+ * the CRM turned down still has to be visible to staff, and this is what puts
+ * them there.
+ */
+async function exportAfterHandover(waId: string): Promise<void> {
+  try {
+    const { queue } = await import('../queue/index.js');
+    await queue.enqueue('ats_export', { waId });
+  } catch (err) {
+    logger.warn({ err, waId }, 'could not queue the ats export after the crm handover');
   }
 }
 
@@ -461,7 +488,7 @@ interface CvFile {
  * decision, not ours — it will refuse the submission if its policy requires a
  * CV, and that refusal is handled where it lands.
  */
-async function readCv(candidate: CandidateDoc): Promise<CvFile | undefined> {
+export async function readCv(candidate: CandidateDoc): Promise<CvFile | undefined> {
   const slot = candidate.documents?.cv;
   if (!slot?.documentId) return undefined;
 
@@ -567,7 +594,7 @@ function nextCvAttempt(candidate: CandidateDoc, sha256: string | undefined): num
  */
 async function syncCvOnly(candidate: CandidateDoc): Promise<void> {
   const crmId = candidate.crmSync?.candidateId;
-  if (candidate.crmSync?.status !== 'synced' || !crmId) return;
+  if (!candidate.crmSync || !crmId) return;
   if (!candidate.documents?.cv?.documentId) return;
   // A second job queued by an earlier sweep, after the first settled it.
   if (candidate.crmSync.cv && candidate.crmSync.cv.status !== 'pending') return;

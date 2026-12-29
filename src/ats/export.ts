@@ -45,6 +45,8 @@ import {
   normalizeAadhaarNumber,
   normalizePassportNumber,
 } from '../identity.js';
+import { crmConfigured } from '../crm/client.js';
+import { idempotencyKeyFor } from '../crm/mapping.js';
 import { atsCollection, atsConfigured, ATS_COLLECTIONS } from './client.js';
 import { writeResolvedAtsCandidate } from './identity.js';
 
@@ -475,6 +477,10 @@ export async function exportToAts(payload: { waId: string }): Promise<void> {
       { $set: exportedSourcingClient(candidate) },
       { upsert: true },
     );
+  } else if (handoverPending(candidate)) {
+    // The CRM is about to create this person itself. `crm/sync.ts` queues this
+    // export again as soon as it has an answer.
+    identityResolution = 'left to the crm handover';
   } else {
     const resolution = await writeResolvedAtsCandidate({
       collection: atsCollection(ATS_COLLECTIONS.candidates),
@@ -484,6 +490,16 @@ export async function exportToAts(payload: { waId: string }): Promise<void> {
         passport: normalizePassportNumber(candidate.profile?.passportNumber),
         aadhaar: normalizeAadhaarNumber(candidate.profile?.aadhaarNumber),
         contacts: contactsFor(candidate),
+        ...(crmConfigured()
+          ? {
+              crm: {
+                candidateId: candidate.crmSync?.candidateId,
+                idempotencyKey: idempotencyKeyFor(candidate),
+                applicationId: candidate.candidateId,
+                handedOver: candidate.crmSync?.status === 'synced',
+              },
+            }
+          : {}),
       },
     });
     identityResolution = resolution.status === 'matched'
@@ -509,6 +525,21 @@ export async function exportToAts(payload: { waId: string }): Promise<void> {
     },
     'conversation exported to the ats',
   );
+}
+
+/**
+ * A finished registration the CRM has not answered for yet.
+ *
+ * The export and the handover are queued together. Whichever ran first used to
+ * decide whether staff saw this person once or twice.
+ */
+export function handoverPending(
+  candidate: Pick<CandidateDoc, 'enquiry' | 'crmSync'>,
+  configured = crmConfigured(),
+): boolean {
+  if (!configured || candidate.enquiry === 'staff' || candidate.enquiry === 'b2b') return false;
+  const sync = candidate.crmSync;
+  return !sync?.candidateId && (!sync || sync.status === 'pending');
 }
 
 /** Every upload of every routed kind, oldest first, each as its own row. */
