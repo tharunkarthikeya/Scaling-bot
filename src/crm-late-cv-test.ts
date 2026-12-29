@@ -209,6 +209,16 @@ await check('the re-send tool lists first, then delivers what is on disk', async
     idempotency_key: idempotencyKeyFor((await get('919000000007'))!),
   });
 
+  // Filed under an older line, or joined to another number's record: has a CV.
+  await sendCv('919000000010', await person('919000000010', { crmSync: refused }));
+  await sendCv('919000000011', await person('919000000011', { crmSync: refused }));
+  await rows().insertMany([
+    { _id: 'old' as never, idempotency_key: 'whatsapp/9/919000000010', resume: { storage_key: 'x' } },
+    {
+      _id: 'joined' as never, idempotency_key: 'whatsapp/9/919000000099',
+      idempotency_aliases: ['whatsapp/9/919000000011'], resume: { storage_key: 'x' },
+    },
+  ]);
   // The CRM has a half-finished record of the first one, and the bot forgot its id.
   await rows().insertOne({
     _id: 'crm-919000000005' as never, profile: { full_name: 'Asha' },
@@ -218,7 +228,7 @@ await check('the re-send tool lists first, then delivers what is on disk', async
   assert.deepEqual(await redeliverCvs(false), {
     'whole registration: would send': 1, 'whole registration: file not on disk': 1, 'cv only: would send': 1,
   });
-  assert.equal(await rows().countDocuments(), 2, 'listing changes nothing');
+  assert.equal(await rows().countDocuments(), 4, 'listing changes nothing');
 
   assert.deepEqual(await redeliverCvs(true), {
     'whole registration: sent': 1, 'whole registration: file not on disk': 1, 'cv only: sent': 1,

@@ -37,17 +37,32 @@ export async function redeliverCvs(apply: boolean): Promise<Record<string, numbe
   const people = await candidates()
     .find({ 'documents.cv.documentId': { $exists: true, $ne: null }, crmSync: { $exists: true } })
     .toArray();
-  const wanted = new Set(people.flatMap((c) => [idempotencyKeyFor(c)]));
+  // By the person's number alone: the line in the key has changed over time, and
+  // somebody filed under an older one already has their CV.
+  const whose = (key: string) => key.split('/').pop()!;
   const records = await ats
     .find(
-      { idempotency_key: { $in: [...wanted] } },
-      { projection: { idempotency_key: 1, 'profile.full_name': 1, 'resume.storage_key': 1 } },
+      { $or: [{ idempotency_key: /^whatsapp\// }, { idempotency_aliases: /^whatsapp\// }] },
+      {
+        projection: {
+          idempotency_key: 1,
+          idempotency_aliases: 1,
+          'profile.full_name': 1,
+          'resume.storage_key': 1,
+        },
+      },
     )
     .toArray();
-  const byKey = new Map(records.map((row) => [row.idempotency_key as string, row]));
+  const byPerson = new Map<string, (typeof records)[number]>();
+  for (const row of records) {
+    for (const key of [row.idempotency_key, ...(row.idempotency_aliases ?? [])]) {
+      if (typeof key !== 'string') continue;
+      if (row.resume || !byPerson.has(whose(key))) byPerson.set(whose(key), row);
+    }
+  }
 
   for (const candidate of people) {
-    const plan = planFor(candidate, byKey.get(idempotencyKeyFor(candidate)) as never);
+    const plan = planFor(candidate, byPerson.get(whose(idempotencyKeyFor(candidate))) as never);
     if (!plan) continue;
     if (externalCandidateDeliveryBlocked(candidate)) {
       count('left: nationality not cleared');
